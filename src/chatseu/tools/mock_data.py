@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import date as Date
 from typing import Annotated, Any
 
@@ -99,19 +100,19 @@ def query_calendar(arguments: CalendarArguments) -> list[dict[str, Any]]:
     """Return synthetic calendar events for the requested date."""
 
     requested_date = arguments.date.isoformat()
-    return [dict(event) for event in CALENDAR_EVENTS if event["date"] == requested_date]
+    return deepcopy([event for event in CALENDAR_EVENTS if event["date"] == requested_date])
 
 
 def query_schedule(arguments: ScheduleArguments) -> list[dict[str, Any]]:
     """Return synthetic timetable entries for the requested week."""
 
-    return [dict(entry) for entry in SCHEDULE_ENTRIES if entry["week"] == arguments.week]
+    return deepcopy([entry for entry in SCHEDULE_ENTRIES if entry["week"] == arguments.week])
 
 
 def query_grades(arguments: GradesArguments) -> list[dict[str, Any]]:
     """Return synthetic grade entries for the requested term."""
 
-    return [dict(entry) for entry in GRADE_ENTRIES if entry["term"] == arguments.term]
+    return deepcopy([entry for entry in GRADE_ENTRIES if entry["term"] == arguments.term])
 
 
 def query_empty_classrooms(arguments: EmptyClassroomsArguments) -> list[dict[str, Any]]:
@@ -120,7 +121,7 @@ def query_empty_classrooms(arguments: EmptyClassroomsArguments) -> list[dict[str
     requested_date = arguments.date.isoformat()
     requested_periods = set(arguments.period)
     return [
-        dict(entry)
+        deepcopy(entry)
         for entry in EMPTY_CLASSROOM_ENTRIES
         if entry["campus"] == arguments.campus
         and entry["date"] == requested_date

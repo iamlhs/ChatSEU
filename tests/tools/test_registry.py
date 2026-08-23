@@ -20,6 +20,23 @@ def test_empty_classroom_query_is_deterministic() -> None:
     assert result.data[0]["room"] == "\u6559\u4e00-101"
 
 
+def test_empty_classroom_results_do_not_mutate_source_fixtures() -> None:
+    """A shallow fixture copy would let one caller corrupt a later result."""
+
+    registry = build_default_registry()
+    arguments = {
+        "campus": "\u4e5d\u9f99\u6e56",
+        "date": "2026-09-01",
+        "period": [3, 4],
+    }
+    first_result = registry.execute("query_empty_classrooms", arguments)
+    first_result.data[0]["period"].clear()
+
+    repeated_result = registry.execute("query_empty_classrooms", arguments)
+
+    assert repeated_result.data[0]["period"] == [3, 4]
+
+
 def test_invalid_tool_arguments_are_a_safe_validation_error() -> None:
     """Skipping argument validation would expose malformed requests to a tool."""
 
