@@ -9,10 +9,10 @@ build/
 *.egg-info/
 
 # Model artifacts and experiment outputs
-data/
-outputs/
-checkpoints/
-wandb/
+/data/
+/outputs/
+/checkpoints/
+/wandb/
 
 # Secrets and local editor files
 .env
