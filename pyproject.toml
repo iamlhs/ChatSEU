@@ -7,7 +7,7 @@ name = "chatseu-align"
 version = "0.1.0"
 description = "Configuration and training utilities for ChatSEU alignment."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.13"
 dependencies = [
     "pydantic>=2.0,<3.0",
     "PyYAML>=6.0,<7.0",
