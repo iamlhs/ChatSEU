@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
+from pathlib import PureWindowsPath
 import re
 from typing import Any
 
@@ -19,6 +21,7 @@ class DocumentChunk:
 
     doc_id: str
     source_url: str
+    retrieved_at: date
     text: str
 
 
@@ -95,6 +98,19 @@ def _source_entries(payload: Any) -> list[dict[str, Any]]:
     return entries
 
 
+def _parse_retrieved_at(value: Any) -> date:
+    """Parse the manifest's strict ISO ``YYYY-MM-DD`` retrieval date."""
+
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("retrieved_at must be an ISO YYYY-MM-DD date")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("retrieved_at must be an ISO YYYY-MM-DD date") from exc
+
+
 def load_documents(manifest: Path) -> list[DocumentChunk]:
     """Load and chunk every source in a YAML manifest.
 
@@ -106,27 +122,44 @@ def load_documents(manifest: Path) -> list[DocumentChunk]:
     with manifest.open(encoding="utf-8") as manifest_file:
         payload = yaml.safe_load(manifest_file)
 
+    manifest_root = manifest.resolve().parent
     chunks: list[DocumentChunk] = []
     seen_keys: set[str] = set()
     for source in _source_entries(payload):
         key = str(source.get("key", "")).strip()
         source_url = str(source.get("source_url", source.get("url", ""))).strip()
         relative_path = source.get("path")
-        if not key or not source_url or not isinstance(relative_path, str) or not relative_path.strip():
+        if (
+            not key
+            or not source_url
+            or not isinstance(relative_path, str)
+            or not relative_path.strip()
+        ):
             raise ValueError("each source requires non-empty key, url, and path")
         if key in seen_keys:
             raise ValueError(f"duplicate source key: {key}")
         seen_keys.add(key)
 
-        source_path = manifest.parent / relative_path
+        retrieved_at = _parse_retrieved_at(source.get("retrieved_at"))
+        relative = Path(relative_path)
+        windows_relative = PureWindowsPath(relative_path)
+        if relative.is_absolute() or windows_relative.is_absolute() or windows_relative.drive:
+            raise ValueError("source path must be relative to the manifest directory")
+        source_path = (manifest_root / relative).resolve(strict=False)
+        try:
+            source_path.relative_to(manifest_root)
+        except ValueError as exc:
+            raise ValueError("source path must remain within manifest directory") from exc
+        if not source_path.is_file():
+            raise ValueError("source path must resolve to a file within manifest directory")
         text = source_path.read_text(encoding="utf-8")
         for chunk_index, chunk_text in enumerate(split_markdown(text)):
             chunks.append(
                 DocumentChunk(
                     doc_id=f"{key}:{chunk_index}",
                     source_url=source_url,
+                    retrieved_at=retrieved_at,
                     text=chunk_text,
                 )
             )
     return chunks
-

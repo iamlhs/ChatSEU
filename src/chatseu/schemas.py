@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,6 +33,7 @@ class Evidence(StrictModel):
 
     doc_id: str = Field(min_length=1)
     source_url: str = Field(min_length=1)
+    retrieved_at: date
     text: str = Field(min_length=1)
 
 

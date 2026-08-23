@@ -4,12 +4,13 @@
 sources:
   - key: library
     url: https://example.edu/library
+    retrieved_at: '2026-08-23'
     path: sample_library.md
     verified: false
     status: illustrative_snapshot
   - key: calendar
     url: https://example.edu/calendar
+    retrieved_at: '2026-08-23'
     path: sample_calendar.md
     verified: false
     status: illustrative_snapshot
-

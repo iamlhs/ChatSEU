@@ -75,6 +75,7 @@ class LocalRetriever:
             Evidence(
                 doc_id=self._chunks[position].doc_id,
                 source_url=self._chunks[position].source_url,
+                retrieved_at=self._chunks[position].retrieved_at,
                 text=self._chunks[position].text,
             )
             for _, position in scored[:k]
