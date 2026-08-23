@@ -20,6 +20,11 @@ _SECRET_PATTERNS = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", re.IGNORECASE),
 )
+_PII_PATTERNS = (
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}\b"),
+    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    re.compile(r"学号\s*[:：]?\s*\d{8,12}(?!\d)"),
+)
 
 
 @dataclass(frozen=True)
@@ -59,7 +64,7 @@ def validate_dataset(
     }
     _assert_unique_ids(split_examples)
     _assert_no_split_leakage(split_examples)
-    _assert_no_secrets(split_examples)
+    _assert_no_sensitive_data(split_examples)
 
     split_counts = {name: len(examples) for name, examples in split_examples.items()}
     return ValidationReport(total_examples=sum(split_counts.values()), split_counts=split_counts)
@@ -94,27 +99,30 @@ def _assert_no_split_leakage(split_examples: Mapping[str, Sequence[SFTExample]])
             assert_no_family_leakage(split_examples[first_name], split_examples[second_name])
 
 
-def _assert_no_secrets(split_examples: Mapping[str, Sequence[SFTExample]]) -> None:
+def _assert_no_sensitive_data(split_examples: Mapping[str, Sequence[SFTExample]]) -> None:
     for split_name, examples in split_examples.items():
         for example in examples:
-            secret = _find_secret(example.model_dump(mode="json"))
-            if secret is not None:
+            sensitive_kind = _find_sensitive_data(example.model_dump(mode="json"))
+            if sensitive_kind is not None:
                 raise ValueError(
-                    f"possible secret in {split_name} example {example.id!r}: {secret!r}"
+                    f"possible {sensitive_kind} in {split_name} example {example.id!r}"
                 )
 
 
-def _find_secret(value: Any) -> str | None:
+def _find_sensitive_data(value: Any) -> str | None:
     if isinstance(value, str):
-        return value if any(pattern.search(value) for pattern in _SECRET_PATTERNS) else None
+        if any(pattern.search(value) for pattern in _SECRET_PATTERNS):
+            return "secret"
+        if any(pattern.search(value) for pattern in _PII_PATTERNS):
+            return "PII"
     if isinstance(value, Mapping):
         for key, item in value.items():
-            found = _find_secret(key) or _find_secret(item)
+            found = _find_sensitive_data(key) or _find_sensitive_data(item)
             if found is not None:
                 return found
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         for item in value:
-            found = _find_secret(item)
+            found = _find_sensitive_data(item)
             if found is not None:
                 return found
     return None

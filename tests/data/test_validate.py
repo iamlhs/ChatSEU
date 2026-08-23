@@ -142,6 +142,47 @@ def test_validate_dataset_rejects_duplicate_ids_and_secrets(tmp_path) -> None:
         validate_dataset({"train": train_path, "validation": validation_path})
 
 
+@pytest.mark.parametrize(
+    ("sensitive_text", "case_name"),
+    [
+        ("Contact student@example.edu for help.", "email"),
+        ("Call 13800138000 for the registrar.", "mainland mobile number"),
+        ("学号：202612345678", "labelled student ID"),
+    ],
+)
+def test_validate_dataset_rejects_pii(tmp_path, sensitive_text, case_name) -> None:
+    """Removing PII scanning would allow personal data into training records."""
+
+    path = tmp_path / f"{case_name}.jsonl"
+    payload = make_sft("pii-1", "calendar_when").model_dump() | {
+        "messages": [
+            {"role": "user", "content": sensitive_text},
+            {"role": "assistant", "content": "I cannot share personal data."},
+        ]
+    }
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="PII"):
+        validate_dataset({"train": path})
+
+
+def test_validate_dataset_does_not_overmatch_an_iso_date(tmp_path) -> None:
+    """A broad digit rule would incorrectly reject ordinary campus dates."""
+
+    path = tmp_path / "dated-example.jsonl"
+    payload = make_sft("dated-1", "calendar_when").model_dump() | {
+        "messages": [
+            {"role": "user", "content": "What happens on 2026-09-01?"},
+            {"role": "assistant", "content": "The term begins on that date."},
+        ]
+    }
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+    report = validate_dataset({"train": path})
+
+    assert report.total_examples == 1
+
+
 def test_validate_dataset_returns_split_counts(tmp_path) -> None:
     """Returning an incomplete report would prevent callers from auditing inputs."""
 
