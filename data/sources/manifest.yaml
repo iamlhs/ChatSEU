@@ -1,0 +1,15 @@
+# Illustrative snapshot only: these entries are not verified Southeast
+# University pages. Replace the example URLs with verified public SEU URLs
+# before using retrieval results as factual citations.
+sources:
+  - key: library
+    url: https://example.edu/library
+    path: sample_library.md
+    verified: false
+    status: illustrative_snapshot
+  - key: calendar
+    url: https://example.edu/calendar
+    path: sample_calendar.md
+    verified: false
+    status: illustrative_snapshot
+
