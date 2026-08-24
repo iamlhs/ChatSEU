@@ -1,0 +1,14 @@
+model_name: Qwen/Qwen3-4B-Instruct-2507
+dataset_path: data/preferences/dpo.jsonl
+source_adapter: artifacts/dpo/final
+output_dir: artifacts/grpo/final
+max_completion_length: 128
+seed: 42
+beta: 0.04
+temperature: 0.9
+learning_rate: 0.000001
+per_device_batch_size: 2
+gradient_accumulation_steps: 2
+num_generations: 2
+num_train_epochs: 1.0
+logging_steps: 1
