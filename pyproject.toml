@@ -9,6 +9,7 @@ description = "Configuration and training utilities for ChatSEU alignment."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
+    "filelock>=3.0,<4.0",
     "pydantic>=2.0,<3.0",
     "PyYAML>=6.0,<7.0",
 ]
