@@ -80,6 +80,21 @@ class ToolRegistry:
 
         return ToolResult(ok=True, data=data)
 
+    def schemas(self) -> list[dict[str, Any]]:
+        """Return OpenAI-compatible function schemas in registration order."""
+
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.argument_model.model_json_schema(),
+                },
+            }
+            for spec in self._specs.values()
+        ]
+
 
 def build_default_registry() -> ToolRegistry:
     """Build the fixed set of synthetic campus tools used by local workflows."""
