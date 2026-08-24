@@ -6,7 +6,6 @@ import json
 from json import JSONDecodeError
 from typing import Any
 
-
 KNOWN_TOOLS = {
     "query_calendar",
     "query_schedule",

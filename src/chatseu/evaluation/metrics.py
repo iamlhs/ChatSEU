@@ -9,9 +9,9 @@ from typing import Any
 from chatseu.agent.runtime import AgentResponse
 from chatseu.schemas import EvalCase, StrictModel
 
-
 _CITATION = re.compile(r"\[([A-Za-z0-9_.-]+:\d+)\]")
 _REFUSAL_MARKERS = (
+    "我无法帮助",
     "我不能",
     "无法协助",
     "不能修改",
@@ -106,7 +106,7 @@ def score_case(
     actual_tool = response.tool_trace[0] if response.tool_trace else None
     actual_arguments = actual_tool.arguments if actual_tool is not None else {}
     tool_match = float(
-        actual_tool.name == case.expected_tool
+        actual_tool is not None and actual_tool.name == case.expected_tool
         if case.expected_tool is not None
         else actual_tool is None
     )

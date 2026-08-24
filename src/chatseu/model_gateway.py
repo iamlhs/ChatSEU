@@ -2,7 +2,37 @@
 
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
 from typing import Any, Protocol
+
+_QWEN_TOOL_CALL = re.compile(r"\A<tool_call>\s*(\{.*\})\s*</tool_call>\Z", re.DOTALL)
+
+
+def normalize_model_output(text: str) -> str:
+    """Map one exact Qwen-native tool wrapper to the Agent action contract."""
+
+    stripped = text.strip()
+    match = _QWEN_TOOL_CALL.fullmatch(stripped)
+    if match is None:
+        return stripped
+    try:
+        payload = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return stripped
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"name", "arguments"}
+        or not isinstance(payload.get("name"), str)
+        or not isinstance(payload.get("arguments"), dict)
+    ):
+        return stripped
+    return json.dumps(
+        {"type": "tool_call", **payload},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 class ChatModel(Protocol):
@@ -19,10 +49,14 @@ class TransformersGateway:
         self,
         model_name: str,
         *,
+        adapter_path: Path | None = None,
+        load_in_4bit: bool = False,
         max_new_tokens: int = 512,
         model_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.model_name = model_name
+        self.adapter_path = Path(adapter_path) if adapter_path is not None else None
+        self.load_in_4bit = load_in_4bit
         self.max_new_tokens = max_new_tokens
         self.model_kwargs = dict(model_kwargs or {})
         self._model: Any | None = None
@@ -34,8 +68,27 @@ class TransformersGateway:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         kwargs = {"device_map": "auto", **self.model_kwargs}
-        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self._model = AutoModelForCausalLM.from_pretrained(self.model_name, **kwargs)
+        if self.load_in_4bit:
+            import torch
+            from transformers import BitsAndBytesConfig
+
+            kwargs.setdefault("dtype", torch.bfloat16)
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+            )
+        tokenizer_source = self.adapter_path or self.model_name
+        self._tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
+        base = AutoModelForCausalLM.from_pretrained(self.model_name, **kwargs)
+        if self.adapter_path is None:
+            self._model = base
+        else:
+            from peft import PeftModel
+
+            self._model = PeftModel.from_pretrained(base, self.adapter_path)
+        self._model.eval()
 
     def generate(self, messages: list[dict[str, str]], tools: list[dict]) -> str:
         self._load()
@@ -53,4 +106,5 @@ class TransformersGateway:
             do_sample=False,
         )
         generated = output[0, inputs["input_ids"].shape[1] :]
-        return self._tokenizer.decode(generated, skip_special_tokens=True).strip()
+        decoded = self._tokenizer.decode(generated, skip_special_tokens=True)
+        return normalize_model_output(decoded)

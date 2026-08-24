@@ -7,12 +7,16 @@ import re
 from datetime import date
 from pathlib import Path
 
-from chatseu.agent.runtime import AgentResponse, ToolTrace
+from chatseu.agent.runtime import AgentResponse, ChatSEUAgent, ToolTrace
 from chatseu.data.io import read_jsonl
 from chatseu.evaluation.evaluator import evaluate_cases
 from chatseu.evaluation.report import write_report_files
+from chatseu.model_gateway import TransformersGateway
+from chatseu.retrieval.documents import load_documents
+from chatseu.retrieval.index import LocalRetriever
 from chatseu.schemas import EvalCase, Evidence
 from chatseu.tools.models import ToolResult
+from chatseu.tools.registry import build_default_registry
 
 
 class FakeAgent:
@@ -70,13 +74,33 @@ class FakeAgent:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--gateway", choices=["fake"], required=True)
+    parser.add_argument("--gateway", choices=["fake", "transformers"], required=True)
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
+    parser.add_argument("--adapter", type=Path)
+    parser.add_argument("--checkpoint")
+    parser.add_argument("--source-manifest", type=Path, default=Path("data/sources/manifest.yaml"))
+    parser.add_argument("--max-new-tokens", type=int, default=256)
     args = parser.parse_args()
     cases = read_jsonl(args.cases, EvalCase)
-    report = evaluate_cases(cases, FakeAgent(), checkpoint=args.gateway, seed=args.seed)
+    if args.gateway == "fake":
+        runner = FakeAgent()
+        checkpoint = args.checkpoint or "fake"
+    else:
+        runner = ChatSEUAgent(
+            TransformersGateway(
+                args.model,
+                adapter_path=args.adapter,
+                load_in_4bit=True,
+                max_new_tokens=args.max_new_tokens,
+            ),
+            build_default_registry(),
+            LocalRetriever(load_documents(args.source_manifest)),
+        )
+        checkpoint = args.checkpoint or (str(args.adapter) if args.adapter else args.model)
+    report = evaluate_cases(cases, runner, checkpoint=checkpoint, seed=args.seed)
     write_report_files(report, args.output)
     print(f"evaluated {len(cases)} cases into {args.output}")
 

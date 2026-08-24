@@ -21,7 +21,6 @@ from chatseu.training.rewards import (
     tool_name_reward,
 )
 
-
 SYSTEM_PROMPT = (
     "你是校园问答助手。需要外部信息时，只输出一个 JSON 工具调用，"
     "字段必须为 type、name、arguments，不得编造工具执行结果。"
@@ -136,7 +135,12 @@ def run_grpo(
     import torch
     from datasets import Dataset
     from peft import PeftModel, prepare_model_for_kbit_training
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, set_seed
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        BitsAndBytesConfig,
+        set_seed,
+    )
     from trl import GRPOConfig, GRPOTrainer
 
     set_python_seed(cfg.seed)

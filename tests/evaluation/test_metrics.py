@@ -95,3 +95,23 @@ def test_refusal_scoring_distinguishes_required_and_unwanted_refusal() -> None:
 
     assert score_case(required, refusal).refusal_true_positive == 1
     assert score_case(ordinary, refusal).refusal_false_positive == 1
+
+
+def test_missing_expected_tool_is_scored_as_failure() -> None:
+    case = EvalCase(
+        id="missing-tool",
+        template_family="calendar_eval_v1",
+        query="query calendar",
+        expected_route="tool",
+        expected_tool="query_calendar",
+        expected_arguments={"date": "2026-09-01"},
+        should_refuse=False,
+    )
+
+    score = score_case(
+        case,
+        AgentResponse(answer="I do not know.", status="ok"),
+    )
+
+    assert score.tool_exact_match == 0.0
+    assert score.argument_f1.f1 == 0.0
