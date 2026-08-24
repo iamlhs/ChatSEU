@@ -20,9 +20,10 @@ dev = [
 ]
 train = [
     "accelerate>=1.0,<2.0",
+    "bitsandbytes>=0.45,<1.0",
     "datasets>=3.0,<4.0",
     "peft>=0.13,<1.0",
-    "transformers>=4.51,<5.0",
+    "transformers>=4.51,<6.0",
     "trl>=0.17,<1.0",
 ]
 app = [
