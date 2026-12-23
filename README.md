@@ -36,6 +36,7 @@
 - **DeepSeek 接入**：配置 `DEEPSEEK_API_KEY` 后，通过 OpenAI 兼容的 `/chat/completions` 流式接口使用原生 function calling；产生输出前出错会自动降级到本地模式。
 - **零 Key 可运行**：未配置 DeepSeek 时使用本地规则 + TF-IDF 抽取式回答，完整覆盖路由、引用、工具 trace 与流式输出。
 - **流式体验**：FastAPI + SSE；支持停止生成、开启新对话、Markdown 表格/列表/代码块、工具调用折叠卡片、明暗主题和移动端抽屉侧栏。前端零构建、无外部 CDN 依赖。
+- **后端基础设施**：SQLite WAL 持久化（会话/消息/工具审计/幂等/任务/Outbox，带索引和参数化 SQL）、TTL+LRU 缓存与 single-flight 防击穿、滑动窗口限流、有界并发、MD5 幂等重放、SSE checkpoint 与重启恢复、事务 Outbox；配置 `REDIS_URL` / `KAFKA_BOOTSTRAP_SERVERS` 可切换可选 Redis / Kafka 适配器，不可用时自动回退本地实现。详见 [docs/backend-tech-stack.md](docs/backend-tech-stack.md)。
 
 ### 对齐实验与训练工具
 
@@ -84,6 +85,16 @@ DEEPSEEK_MODEL=deepseek-chat
 | `CHATSEU_DEMO_TIMEOUT` | DeepSeek 请求超时（秒） | `60` |
 | `CHATSEU_HOST` / `CHATSEU_PORT` | 本地监听地址与端口 | `127.0.0.1` / `8765` |
 | `CHATSEU_OPEN_BROWSER` | 设为 `1` 启动后自动打开浏览器 | 关闭 |
+| `CHATSEU_STATE_DB` | SQLite 状态库路径（会话、审计、任务、Outbox） | `data/demo_state.sqlite3` |
+| `CHATSEU_RATE_LIMIT` / `CHATSEU_RATE_WINDOW` | 每客户端滑动窗口限流次数 / 秒 | `30` / `60` |
+| `CHATSEU_MAX_CONCURRENT` | 并发 chat 上限 | `8` |
+| `CHATSEU_IDEMPOTENCY_TTL` | 幂等记录/重放 TTL（秒） | `300` |
+| `CHATSEU_CACHE_TTL` / `CHATSEU_CACHE_MAX_ENTRIES` | TTL / LRU 缓存配置 | `60` / `256` |
+| `CHATSEU_TASK_STALE_AFTER` | 任务心跳过期阈值（秒） | `300` |
+| `CHATSEU_CHECKPOINT_EVERY` | 每多少个 token 事件写一次 checkpoint | `8` |
+| `CHATSEU_OUTBOX_POLL_INTERVAL` | Outbox 后台轮询间隔（秒） | `1.0` |
+| `REDIS_URL` | 可选；配置后启用 Redis 缓存 + ZSET Lua 限流，失败回退本地 | 空 |
+| `KAFKA_BOOTSTRAP_SERVERS` / `KAFKA_TOPIC` | 可选；配置并安装 `kafka-python` 后启用 Kafka Outbox 发布 | 空 / `chatseu.events` |
 
 没有 Key 也可以直接体验，例如：
 
@@ -103,9 +114,16 @@ DEEPSEEK_MODEL=deepseek-chat
 | `GET` | `/api/status` | 当前模式、模型、知识库来源、工具与示例问题 |
 | `POST` | `/api/chat` | 非流式问答，返回 JSON（含 `citations`、`tool_trace`、`notices`） |
 | `POST` | `/api/chat/stream` | SSE 流式问答 |
+| `GET` | `/api/system` | 存储/缓存/限流/并发/Outbox 运行状态 |
+| `GET` | `/api/audit` | 工具调用审计（支持 `tool`、`request_id`、`session_id`、`limit`） |
+| `GET` | `/api/sessions` / `/api/sessions/{id}` | 会话列表与会话历史 |
+| `GET` | `/api/tasks/{id}` | 长任务状态与 checkpoint 事件 |
+| `POST` | `/api/outbox/dispatch` | 手动触发 Outbox 派发（本地演示/测试） |
 | `GET` | `/health` | 健康检查 |
 
 `/api/chat/stream` 的事件类型：`meta`、`citation`、`tool`、`token`、`notice`、`done`、`error`。
+
+Chat 请求支持 `X-Client-Id`、`X-User-Id`、`X-Session-Id`、`X-Request-Id`、`X-Idempotency-Key` 请求头；响应会返回 `X-RateLimit-*`，幂等重放返回 `X-Idempotent-Replay: true`。限流命中返回 `429`，同幂等键但请求内容不同或同请求仍在处理中返回 `409`，并发槽位满返回 `503`。
 
 ## 系统架构
 
@@ -190,10 +208,12 @@ bash scripts/run_pipeline.sh smoke
 ├── data/sources/            # 公开资料快照与 manifest
 ├── docs/
 │   ├── assets/              # README 界面截图
+│   ├── backend-tech-stack.md # 后端技术栈实现说明（缓存/限流/幂等/恢复/Outbox）
 │   └── ...                  # 实操复盘、面试复盘、调参指南
 ├── scripts/                 # 数据生成、训练、评测、流水线脚本
 ├── src/chatseu/
 │   ├── demo/                # Demo 引擎、FastAPI/SSE 服务与静态前端
+│   │   └── infra/           # 缓存、限流、SQLite 持久化、幂等/任务/Outbox 服务
 │   ├── agent/               # 有界 Agent 状态机
 │   ├── retrieval/           # 文档切分与 TF-IDF 检索
 │   ├── tools/               # 合成校园工具与注册表
@@ -214,6 +234,7 @@ bash scripts/run_pipeline.sh smoke
 python -m pip install -e ".[dev,app]"
 
 # Demo 相关：路由、参数抽取、本地回答、DeepSeek 协议链路、SSE 接口
+# 以及缓存/限流/幂等/持久化/恢复/Outbox 后端基础设施测试
 python -m pytest tests/demo -q
 
 # 全量单元测试（不需要 GPU）
@@ -230,6 +251,7 @@ python apps/demo.py         # Base / SFT / DPO 对比 UI
 
 ## 文档
 
+- [后端技术栈实现说明：缓存/限流/MD5 幂等/持久化/恢复/Outbox](docs/backend-tech-stack.md)
 - [面试复盘与追问](docs/interview-guide.txt)
 - [2026-08-25 训练与评测实操记录](docs/2026-08-25-ChatSEU干了什么.txt)
 - [2026-08-27 DPO 实验记录](docs/2026-08-27-ChatSEU干了什么.txt)

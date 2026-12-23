@@ -23,6 +23,7 @@ from typing import Any, Iterator, Literal
 
 import httpx
 
+from chatseu.demo.infra.cache import CacheBackend
 from chatseu.retrieval.documents import DocumentChunk, load_documents
 from chatseu.retrieval.index import LocalRetriever
 from chatseu.schemas import Evidence
@@ -175,6 +176,18 @@ class DemoConfig:
     max_tool_steps: int = 3
     stream_delay: float = 0.008
     trust_env: bool = True
+    # Backend infrastructure (local fallbacks run out of the box).
+    state_db: str = ":memory:"
+    redis_url: str = ""
+    cache_ttl: float = 60.0
+    cache_max_entries: int = 256
+    rate_limit_limit: int = 30
+    rate_limit_window: float = 60.0
+    max_concurrent: int = 8
+    idempotency_ttl: float = 300.0
+    stale_after: float = 300.0
+    outbox_poll_interval: float = 1.0
+    checkpoint_interval_events: int = 8
 
     @classmethod
     def from_env(cls) -> "DemoConfig":
@@ -187,6 +200,12 @@ class DemoConfig:
             except ValueError:
                 return default
 
+        raw_state_db = os.environ.get("CHATSEU_STATE_DB", "").strip()
+        if raw_state_db:
+            state_path = Path(raw_state_db)
+            state_db = str(state_path if state_path.is_absolute() else PROJECT_ROOT / state_path)
+        else:
+            state_db = str(PROJECT_ROOT / "data" / "demo_state.sqlite3")
         mode = os.environ.get("CHATSEU_DEMO_MODE", "").strip().lower()
         force_local = mode == "local" or os.environ.get("CHATSEU_DEMO_FORCE_LOCAL", "").strip().lower() in {
             "1",
@@ -203,6 +222,17 @@ class DemoConfig:
             max_tokens=int(_number("CHATSEU_DEMO_MAX_TOKENS", 1200)),
             timeout=_number("CHATSEU_DEMO_TIMEOUT", 60.0),
             stream_delay=_number("CHATSEU_DEMO_STREAM_DELAY", 0.008),
+            state_db=state_db,
+            redis_url=os.environ.get("REDIS_URL", "").strip(),
+            cache_ttl=_number("CHATSEU_CACHE_TTL", 60.0),
+            cache_max_entries=int(_number("CHATSEU_CACHE_MAX_ENTRIES", 256)),
+            rate_limit_limit=int(_number("CHATSEU_RATE_LIMIT", 30)),
+            rate_limit_window=_number("CHATSEU_RATE_WINDOW", 60.0),
+            max_concurrent=int(_number("CHATSEU_MAX_CONCURRENT", 8)),
+            idempotency_ttl=_number("CHATSEU_IDEMPOTENCY_TTL", 300.0),
+            stale_after=_number("CHATSEU_TASK_STALE_AFTER", 300.0),
+            outbox_poll_interval=_number("CHATSEU_OUTBOX_POLL_INTERVAL", 1.0),
+            checkpoint_interval_events=int(_number("CHATSEU_CHECKPOINT_EVERY", 8)),
         )
 
 
@@ -418,12 +448,16 @@ class DemoEngine:
         config: DemoConfig | None = None,
         *,
         manifest_path: Path | None = None,
+        cache: CacheBackend | None = None,
+        cache_ttl: float | None = None,
     ) -> None:
         self.config = config or DemoConfig()
         self.manifest_path = manifest_path or MANIFEST_PATH
         self.chunks: list[DocumentChunk] = load_documents(self.manifest_path)
         self.retriever = LocalRetriever(self.chunks)
         self.registry = build_demo_registry()
+        self._cache = cache
+        self._cache_ttl = self.config.cache_ttl if cache_ttl is None else cache_ttl
 
     @property
     def mode(self) -> Literal["deepseek", "local"]:
@@ -499,10 +533,14 @@ class DemoEngine:
         except ValueError:
             return key, 0
 
-    def select_evidence(self, query: str, *, k: int | None = None) -> list[Evidence]:
-        """Retrieve focused, thresholded evidence and drop boilerplate intros."""
+    def _knowledge_version(self) -> str:
+        try:
+            stat = self.manifest_path.stat()
+            return f"{stat.st_mtime_ns}:{stat.st_size}"
+        except OSError:
+            return "0"
 
-        limit = k or self.config.retrieval_k
+    def _select_evidence_uncached(self, query: str, limit: int) -> list[Evidence]:
         allowed_keys: set[str] = set()
         for pattern, keys in _TOPIC_FILTERS:
             if pattern.search(query):
@@ -528,6 +566,20 @@ class DemoEngine:
         ]
         selected.sort(key=self._doc_order)
         return selected[:limit]
+
+    def select_evidence(self, query: str, *, k: int | None = None) -> list[Evidence]:
+        """Retrieve focused evidence, using cache-aside with manifest-versioned keys."""
+
+        limit = k or self.config.retrieval_k
+        if self._cache is None:
+            return self._select_evidence_uncached(query, limit)
+        cache_key = f"rag:{self._knowledge_version()}:{limit}:{' '.join(query.split())}"
+        cached = self._cache.get_or_set(
+            cache_key,
+            lambda: [item.model_dump(mode="json") for item in self._select_evidence_uncached(query, limit)],
+            ttl=self._cache_ttl,
+        )
+        return [Evidence.model_validate(item) for item in (cached or [])]
 
     def _citation_payload(self, evidence: Evidence) -> dict[str, Any]:
         heading, body = self._split_heading(evidence.text)

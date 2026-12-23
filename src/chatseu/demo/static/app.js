@@ -48,6 +48,10 @@
     active: null,
     started: false,
     theme: 'light',
+    sessionId: '',
+    clientId: '',
+    userId: 'demo-user',
+    stopReadyAt: 0,
   };
 
   const els = {
@@ -97,6 +101,25 @@
 
   function timeNow() {
     return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
+  function randomId(prefix) {
+    const raw = window.crypto && typeof window.crypto.randomUUID === 'function'
+      ? window.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    return `${prefix}-${raw}`;
+  }
+
+  function loadClientId() {
+    try {
+      const saved = localStorage.getItem('chatseu-client-id');
+      if (saved) return saved;
+      const created = randomId('client');
+      localStorage.setItem('chatseu-client-id', created);
+      return created;
+    } catch (error) {
+      return randomId('client');
+    }
   }
 
   function inlineMd(text) {
@@ -562,12 +585,25 @@
     scrollToBottom(true);
 
     const historySnapshot = state.history.slice(-8);
+    const requestId = randomId('req');
 
     try {
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, history: historySnapshot }),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': state.clientId,
+          'X-User-Id': state.userId,
+          'X-Session-Id': state.sessionId,
+          'X-Request-Id': requestId,
+          'X-Idempotency-Key': requestId,
+        },
+        body: JSON.stringify({
+          message,
+          history: historySnapshot,
+          session_id: state.sessionId,
+          request_id: requestId,
+        }),
         signal: controller.signal,
       });
       if (!response.ok || !response.body) {
@@ -629,12 +665,15 @@
 
   function setStreaming(flag) {
     state.streaming = flag;
+    if (flag) state.stopReadyAt = performance.now() + 250;
     if (!flag) state.controller = null;
     updateSendButton();
   }
 
   function stopStreaming() {
-    if (state.controller) state.controller.abort();
+    if (!state.controller) return;
+    if (performance.now() < state.stopReadyAt) return;
+    state.controller.abort();
   }
 
   function updateSendButton() {
@@ -698,12 +737,13 @@
   }
 
   function newChat() {
-    if (state.streaming) stopStreaming();
+    if (state.controller) state.controller.abort();
     state.history = [];
     state.started = false;
     state.active = null;
     state.streaming = false;
     state.controller = null;
+    state.sessionId = randomId('session');
     els.messages.innerHTML = '';
     els.welcome.hidden = false;
     updateSendButton();
@@ -832,6 +872,8 @@
 
   function init() {
     initTheme();
+    state.clientId = loadClientId();
+    state.sessionId = randomId('session');
     bindEvents();
     autoResizeInput();
     updateSendButton();
