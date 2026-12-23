@@ -208,7 +208,7 @@ bash scripts/run_pipeline.sh smoke
 ├── data/sources/            # 公开资料快照与 manifest
 ├── docs/
 │   ├── assets/              # README 界面截图
-│   ├── agent-ai-harness-guide.docx # Agent / AI / Harness 面试速记手册（15 页精简版）
+│   ├── agent-ai-harness-guide.docx # Agent / AI / Harness 面试速记手册（15 页文字版）
 │   ├── backend-tech-stack.md # 后端技术栈实现说明（缓存/限流/幂等/恢复/Outbox）
 │   └── ...                  # 实操复盘、面试复盘、调参指南
 ├── scripts/                 # 数据生成、训练、评测、流水线脚本
@@ -252,7 +252,7 @@ python apps/demo.py         # Base / SFT / DPO 对比 UI
 
 ## 文档
 
-- [Agent / AI / Harness 面试速记手册（Word，15 页精简版，含关键代码片段）](docs/agent-ai-harness-guide.docx)
+- [Agent / AI / Harness 面试速记手册（Word，15 页文字速记版，含少量关键代码锚点）](docs/agent-ai-harness-guide.docx)
 - [后端技术栈实现说明：缓存/限流/MD5 幂等/持久化/恢复/Outbox](docs/backend-tech-stack.md)
 - [面试复盘与追问](docs/interview-guide.txt)
 - [2026-08-25 训练与评测实操记录](docs/2026-08-25-ChatSEU干了什么.txt)
