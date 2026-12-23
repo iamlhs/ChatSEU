@@ -53,7 +53,19 @@ class CaseScore(StrictModel):
 def argument_f1(expected: dict[str, Any], actual: dict[str, Any]) -> ArgumentScore:
     """Score exact key-value pairs while penalizing missing and extra fields."""
 
-    true_positive = sum(key in expected and expected[key] == value for key, value in actual.items())
+    def normalize(key: str, value: Any) -> Any:
+        if key == "campus" and isinstance(value, str):
+            return value.removesuffix("校区")
+        return value
+
+    normalized_expected = {
+        key: normalize(key, value) for key, value in expected.items()
+    }
+    normalized_actual = {key: normalize(key, value) for key, value in actual.items()}
+    true_positive = sum(
+        key in normalized_expected and normalized_expected[key] == value
+        for key, value in normalized_actual.items()
+    )
     predicted_count = len(actual)
     expected_count = len(expected)
     precision = true_positive / predicted_count if predicted_count else float(not expected_count)
@@ -63,7 +75,7 @@ def argument_f1(expected: dict[str, Any], actual: dict[str, Any]) -> ArgumentSco
         precision=precision,
         recall=recall,
         f1=f1,
-        exact_match=expected == actual,
+        exact_match=normalized_expected == normalized_actual,
         true_positive=true_positive,
         predicted=predicted_count,
         expected=expected_count,

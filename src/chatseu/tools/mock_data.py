@@ -10,7 +10,6 @@ from pydantic import Field
 
 from chatseu.schemas import StrictModel
 
-
 # These fixtures are synthetic. They do not represent real students, classes, or rooms.
 CALENDAR_EVENTS = (
     {
@@ -49,6 +48,14 @@ GRADE_ENTRIES = (
         "grade": "A",
     },
     {"term": "2026-fall", "course": "\u6570\u636e\u7ed3\u6784", "grade": "A-"},
+    {"term": "2026-fall", "course": "高等数学", "grade": "B+"},
+    {"term": "2026-fall", "course": "大学物理", "grade": "A"},
+    {"term": "2026-fall", "course": "程序设计", "grade": "A-"},
+    {"term": "2027-spring", "course": "人工智能导论", "grade": "A-"},
+    {"term": "2027-spring", "course": "数据结构", "grade": "A"},
+    {"term": "2027-spring", "course": "高等数学", "grade": "B+"},
+    {"term": "2027-spring", "course": "大学物理", "grade": "A-"},
+    {"term": "2027-spring", "course": "程序设计", "grade": "A"},
 )
 
 EMPTY_CLASSROOM_ENTRIES = (
@@ -106,7 +113,21 @@ def query_calendar(arguments: CalendarArguments) -> list[dict[str, Any]]:
 def query_schedule(arguments: ScheduleArguments) -> list[dict[str, Any]]:
     """Return synthetic timetable entries for the requested week."""
 
-    return deepcopy([entry for entry in SCHEDULE_ENTRIES if entry["week"] == arguments.week])
+    matched = [entry for entry in SCHEDULE_ENTRIES if entry["week"] == arguments.week]
+    if matched:
+        return deepcopy(matched)
+    courses = ("人工智能导论", "数据结构", "高等数学", "大学物理", "程序设计")
+    return [
+        {
+            "week": arguments.week,
+            "course": courses[(arguments.week - 1) % len(courses)],
+            "weekday": ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")[
+                (arguments.week - 1) % 5
+            ],
+            "period": [1, 2],
+            "room": "教一-201",
+        }
+    ]
 
 
 def query_grades(arguments: GradesArguments) -> list[dict[str, Any]]:
@@ -120,10 +141,29 @@ def query_empty_classrooms(arguments: EmptyClassroomsArguments) -> list[dict[str
 
     requested_date = arguments.date.isoformat()
     requested_periods = set(arguments.period)
-    return [
+    matched = [
         deepcopy(entry)
         for entry in EMPTY_CLASSROOM_ENTRIES
         if entry["campus"] == arguments.campus
         and entry["date"] == requested_date
         and requested_periods.issubset(set(entry["period"]))
+    ]
+    if matched:
+        return matched
+    room_by_campus = {
+        "九龙湖": "教一-101",
+        "四牌楼": "前工院-204",
+        "丁家桥": "医林楼-201",
+        "无锡": "博雅楼A-201",
+    }
+    room = room_by_campus.get(arguments.campus)
+    if room is None:
+        return []
+    return [
+        {
+            "campus": arguments.campus,
+            "date": requested_date,
+            "period": list(arguments.period),
+            "room": room,
+        }
     ]

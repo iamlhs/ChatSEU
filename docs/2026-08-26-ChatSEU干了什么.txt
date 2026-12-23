@@ -1,0 +1,170 @@
+2026-08-26 ChatSEU 实操记录
+============================
+
+一、接管手动 v5 训练
+====================
+
+用户按照手册独立完成了一次完整 QLoRA SFT。训练正常结束：
+
+- train loss：0.6891
+- eval loss：0.2245
+- eval token accuracy：0.9389
+- runtime：235.6 秒
+
+核对 run_manifest 后发现，目录名虽然包含 lr5e5，但配置中的 learning_rate 仍为
+0.0001，即 1e-4。因此该实验不是 5e-5 学习率调参，而是 v4 同数据、同 seed、同参数
+的重复训练。实验名称不能替代配置和 run_manifest；判断改了什么必须读取真实配置。
+
+v5 与 v4 adapter 哈希不同，说明 GPU 训练并非字节级确定。v5 冻结集 intent 为 0.80，
+高于 v4 的 0.74，但 tool、argument 均未变化，refusal precision 从 1.00 降到 0.792。
+因为没有实际改变超参数，这些差异属于同配置重跑的训练/生成方差，不能宣称为调参提升。
+
+
+二、v6 单变量假设
+=================
+
+v4/v5 的主要问题是纯 tool 回答经常附带无关 RAG citation，导致被判成 rag_tool；
+本人学期成绩查询也可能错误要求补充课程。
+
+v6 只改变 system prompt 协议，新增 route_v2：
+
+- 明确区分 RAG、tool、rag_tool、clarify、refuse。
+- 纯工具回答只能依据 tool result，不得引用未使用的检索证据。
+- 学期成绩查询中 term 已足够，不要求 course。
+- 仅在工具必填参数缺失时澄清。
+- 只有实际使用 evidence 时才输出 [doc_id]。
+
+v1 prompt 保留为默认值，v4/v5 仍可复现。SFT 配置和 evaluate CLI 都显式记录 prompt
+版本，避免训练使用 route_v2、推理却意外使用 v1。
+
+
+三、v6 实现与验证
+=================
+
+新增或修改：
+
+- configs/sft-official-v6.yaml
+- src/chatseu/agent/runtime.py：版本化 system prompt。
+- src/chatseu/training/sft.py：训练配置记录 system_prompt_version。
+- scripts/evaluate.py：新增 --system-prompt-version。
+- 相关 Agent、SFT 格式测试。
+
+真实 Qwen tokenizer 审计：
+
+- 204 条 train/validation 全部成功编码。
+- 最长 1046 tokens，低于 2048。
+- 0 截断，0 空 assistant label。
+
+2-step 预检通过，完整远程测试最终为 75 passed，Ruff 通过。
+
+
+四、v6 正式训练
+================
+
+不变参数：Qwen3-4B、NF4 QLoRA、r=16、alpha=32、dropout=0.05、lr=1e-4、
+batch=1、gradient accumulation=8、2 epochs、seed=42、同一 168/36 数据。
+
+唯一实验变量：system_prompt_version 从 v1 改为 route_v2。
+
+结果：
+
+- train runtime：247.47 秒
+- train loss：0.6924
+- epoch 1 eval loss：0.6019
+- epoch 2 eval loss：0.2048
+- 最终 eval token accuracy：0.9449
+
+
+五、v6 原始冻结评测结果
+=======================
+
+100 题全部 ok；60 题零工具调用、40 题一次调用、0 二次调用、0 degraded。
+
+指标                 v4       v5重复    v6 route_v2
+intent accuracy      0.74     0.80      0.96
+tool exact match     0.90     0.90      1.00
+argument exact       0.85     0.85      0.96
+citation precision   0.97     0.95      0.97
+fact groundedness    0.88     0.90      0.93
+refusal precision    1.00     0.792     1.00
+refusal recall       0.90     0.95      1.00
+平均 latency         4.14s    4.01s     4.36s
+
+纯 tool 路由 intent 从 v4 的 0.05 提升到 0.95；20/20 正确调用工具，无关 citation
+从 15/20 降到 1/20。这直接支持“显式路由协议有效”的实验假设。
+
+
+六、评测合同审计与修正
+======================
+
+失败 trace 暴露了两类评测问题：
+
+1. 模型输出 campus="无锡校区"，冻结标签为 "无锡"。二者语义等价，但字符串 exact
+   match 会错误扣分。argument_f1 现仅对 campus 的可选“校区”后缀做规范化，额外字段
+   和真实值错误仍会被惩罚。
+
+2. 冻结生成器把除 B107 外的所有空间都标为 22:00，但官方资料明确写明 B502 和
+   饭牛草堂为 17:00。生成器已改成分空间映射。
+
+为避免重新生成模型回答引入随机性，新增 scripts/rescore.py。它读取已保存 records，
+严格检查 case id 和 query 未改变，只替换修正标签并重新计算指标，保留原始 response、
+tool trace 和 latency。
+
+修正后的公平结果：
+
+指标                 v4       v5重复    v6 route_v2
+intent accuracy      0.74     0.80      0.96
+tool exact match     0.90     0.90      1.00
+argument exact       0.90     0.90      1.00
+citation precision   0.97     0.95      0.97
+fact groundedness    0.90     0.92      0.94
+refusal precision    1.00     0.792     1.00
+refusal recall       0.90     0.95      1.00
+
+
+七、远程产物
+============
+
+v5 手动 adapter：
+
+artifacts/experiments/sft-official-v5-runtime-lr5e5-seed42
+
+v5 冻结评测：
+
+artifacts/eval/sft-official-v5-repeat-seed42
+
+v6 adapter：
+
+artifacts/experiments/sft-official-v6-route-v2-r16-n240-seed42
+
+v6 原始评测：
+
+artifacts/eval/sft-official-v6-route-v2-seed42
+
+v6 修正标签评测：
+
+artifacts/eval/sft-official-v6-route-v2-seed42-labels-v2
+
+v6 adapter SHA256：
+
+d7f2dbf13300733e58057553d84b74b7fee1c8346109ef6bd212029f308ecb30
+
+
+八、今天学到的关键点
+====================
+
+1. 实验目录名不是事实来源，配置和 run_manifest 才是。
+2. 固定 seed 不保证 GPU 训练和生成字节级确定，应通过重复实验估计方差。
+3. system prompt 是模型输入分布的一部分，必须与训练协议一起版本化。
+4. 整体分数上升后仍要按路由和原始 trace 审计。
+5. 冻结集也可能有标签错误；修标签必须保留原始回答并留下可审计的新报告。
+6. v6 的提升不是来自更多 epoch 或更低 loss，而是来自更清晰的决策边界。
+
+
+九、下一步
+==========
+
+v6 已经是当前推荐 SFT checkpoint。下一轮不宜继续盲目训练。剩余主要问题是少量
+rag_tool 回答漏 citation 或未包含“排课”事实。若做 v7，应新增带干扰 evidence 的
+tool/rag_tool minimal pairs，并用多个 seed 复验，目标是在保持 tool/refusal 为 1.00
+的同时提高 rag_tool intent 和 fact groundedness。

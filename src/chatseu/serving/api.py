@@ -7,13 +7,17 @@ import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from threading import Lock
-from typing import Protocol
+from typing import Protocol, cast
 
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import Field, field_validator
 
-from chatseu.agent.runtime import AgentResponse, ChatSEUAgent
+from chatseu.agent.runtime import (
+    AgentResponse,
+    ChatSEUAgent,
+    SystemPromptVersion,
+)
 from chatseu.model_gateway import TransformersGateway
 from chatseu.retrieval.documents import load_documents
 from chatseu.retrieval.index import LocalRetriever
@@ -62,11 +66,20 @@ class _LazyAgent:
 
 def _default_agent() -> ChatSEUAgent:
     model_name = os.environ.get("CHATSEU_MODEL", "Qwen/Qwen3-4B-Instruct-2507")
+    adapter = os.environ.get("CHATSEU_ADAPTER")
+    prompt_version = os.environ.get("CHATSEU_SYSTEM_PROMPT_VERSION", "v1")
+    if prompt_version not in ("v1", "route_v2"):
+        raise ValueError(f"unsupported system prompt version: {prompt_version}")
     manifest = Path(os.environ.get("CHATSEU_SOURCE_MANIFEST", "data/sources/manifest.yaml"))
     return ChatSEUAgent(
-        TransformersGateway(model_name, load_in_4bit=True),
+        TransformersGateway(
+            model_name,
+            adapter_path=Path(adapter) if adapter else None,
+            load_in_4bit=True,
+        ),
         build_default_registry(),
         LocalRetriever(load_documents(manifest)),
+        system_prompt_version=cast(SystemPromptVersion, prompt_version),
     )
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from chatseu.schemas import ChatMessage, SFTExample
 from chatseu.training.sft import build_tokenized_rows, format_sft_example
 
@@ -9,7 +11,12 @@ from chatseu.training.sft import build_tokenized_rows, format_sft_example
 class FakeTokenizer:
     """Expose stable per-message token spans without external dependencies."""
 
-    role_token = {"system": 10, "user": 20, "assistant": 30, "tool": 40}
+    role_token: ClassVar[dict[str, int]] = {
+        "system": 10,
+        "user": 20,
+        "assistant": 30,
+        "tool": 40,
+    }
 
     def apply_chat_template(
         self,
@@ -33,6 +40,28 @@ class MappingTokenizer(FakeTokenizer):
 
     def apply_chat_template(self, *args, **kwargs) -> dict[str, list[int]]:
         return {"input_ids": super().apply_chat_template(*args, **kwargs)}
+
+
+class RuntimeRecordingTokenizer(FakeTokenizer):
+    """Record the runtime-only prompt contract supplied to every prefix render."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool,
+        add_generation_prompt: bool,
+        tools: list[dict] | None = None,
+    ) -> list[int]:
+        self.calls.append({"messages": messages, "tools": tools})
+        return super().apply_chat_template(
+            messages,
+            tokenize=tokenize,
+            add_generation_prompt=add_generation_prompt,
+        )
 
 
 def test_prompt_tokens_are_masked() -> None:
@@ -131,3 +160,55 @@ def test_batch_encoding_input_ids_are_extracted_before_labeling() -> None:
 
     assert item["input_ids"] == [20, 108, 2, 30, 106, 2]
     assert item["labels"] == [-100, -100, -100, 30, 106, 2]
+
+
+def test_runtime_alignment_injects_agent_system_prompt_and_tool_schemas() -> None:
+    example = SFTExample(
+        id="sft-runtime",
+        template_family="calendar_train_runtime",
+        messages=[
+            ChatMessage(role="user", content="Check 2026-09-01."),
+            ChatMessage(role="assistant", content='{"type":"tool_call"}'),
+        ],
+    )
+    tools = [{"type": "function", "function": {"name": "query_calendar"}}]
+    tokenizer = RuntimeRecordingTokenizer()
+
+    item = format_sft_example(
+        example,
+        tokenizer,
+        max_seq_length=128,
+        runtime_protocol_alignment=True,
+        tools=tools,
+    )
+
+    assert tokenizer.calls
+    assert all(call["tools"] == tools for call in tokenizer.calls)
+    assert all(call["messages"][0]["role"] == "system" for call in tokenizer.calls)
+    assert "Never invent tool results" in tokenizer.calls[0]["messages"][0]["content"]
+    assert item["labels"][:6] == [-100] * 6
+    assert item["labels"][6:] == item["input_ids"][6:]
+
+
+def test_runtime_alignment_uses_selected_system_prompt_version() -> None:
+    example = SFTExample(
+        id="sft-route-v2",
+        template_family="tool_train_route_v2",
+        messages=[
+            ChatMessage(role="user", content="Show my 2026-fall grades."),
+            ChatMessage(role="assistant", content='{"type":"tool_call"}'),
+        ],
+    )
+    tokenizer = RuntimeRecordingTokenizer()
+
+    format_sft_example(
+        example,
+        tokenizer,
+        runtime_protocol_alignment=True,
+        tools=[{"type": "function"}],
+        system_prompt_version="route_v2",
+    )
+
+    prompt = tokenizer.calls[0]["messages"][0]["content"]
+    assert "term alone is sufficient for query_grades" in prompt
+    assert "do not cite retrieved evidence" in prompt

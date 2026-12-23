@@ -69,6 +69,45 @@ def evaluate_cases(
             )
         )
 
+    return _build_report(records, checkpoint=checkpoint, seed=seed)
+
+
+def rescore_records(
+    cases: list[EvalCase],
+    records: list[EvaluationRecord],
+    *,
+    checkpoint: str,
+    seed: int = 42,
+) -> EvaluationReport:
+    """Recompute metrics after a label fix without regenerating model responses."""
+
+    previous = {record.case.id: record for record in records}
+    if len(previous) != len(records) or {case.id for case in cases} != set(previous):
+        raise ValueError("case IDs do not match the stored evaluation records")
+    rescored: list[EvaluationRecord] = []
+    for case in cases:
+        record = previous[case.id]
+        if case.query != record.case.query:
+            raise ValueError(f"query changed for case {case.id}")
+        rescored.append(
+            EvaluationRecord(
+                case=case,
+                response=record.response,
+                score=score_case(
+                    case,
+                    record.response,
+                    latency_ms=record.score.latency_ms,
+                ),
+            )
+        )
+    return _build_report(rescored, checkpoint=checkpoint, seed=seed)
+
+
+def _build_report(
+    records: list[EvaluationRecord], *, checkpoint: str, seed: int
+) -> EvaluationReport:
+    """Aggregate already scored records into a serializable report."""
+
     scalar_values = {
         "intent_accuracy": [record.score.intent_accuracy for record in records],
         "tool_exact_match": [record.score.tool_exact_match for record in records],

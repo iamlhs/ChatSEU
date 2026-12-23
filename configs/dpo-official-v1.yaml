@@ -1,0 +1,16 @@
+model_name: Qwen/Qwen3-4B-Instruct-2507
+dataset_path: data/preferences/dpo-official-v1-route-v2-rule84.jsonl
+sft_adapter: artifacts/experiments/sft-official-v6-route-v2-r16-n240-seed42
+output_dir: artifacts/experiments/dpo-official-v1-route-v2-beta01-n84-seed42
+max_length: 2048
+seed: 42
+beta: 0.1
+learning_rate: 0.000005
+per_device_batch_size: 1
+gradient_accumulation_steps: 4
+num_train_epochs: 1.0
+logging_steps: 1
+label_filter: rule
+runtime_protocol_alignment: true
+system_prompt_version: route_v2
+gradient_checkpointing: false

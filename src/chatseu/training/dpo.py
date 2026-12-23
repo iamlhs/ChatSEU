@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from chatseu.data.io import read_jsonl
 from chatseu.schemas import PreferenceExample, StrictModel
@@ -31,6 +31,17 @@ class DPOTrainingConfig(StrictModel):
     num_train_epochs: float = Field(gt=0)
     logging_steps: int = Field(gt=0)
     label_filter: Literal["human", "rule", "mixed"] = "mixed"
+    runtime_protocol_alignment: bool = False
+    system_prompt_version: Literal["v1", "route_v2"] = "v1"
+    gradient_checkpointing: bool = False
+
+    @model_validator(mode="after")
+    def reject_unsafe_checkpoint_recomputation(self) -> DPOTrainingConfig:
+        if self.gradient_checkpointing:
+            raise ValueError(
+                "gradient checkpointing is incompatible with the dual-adapter reference"
+            )
+        return self
 
 
 def load_dpo_config(path: Path) -> DPOTrainingConfig:
@@ -38,19 +49,57 @@ def load_dpo_config(path: Path) -> DPOTrainingConfig:
         return DPOTrainingConfig.model_validate(yaml.safe_load(handle))
 
 
-def format_dpo_example(example: PreferenceExample) -> dict[str, Any]:
+def format_dpo_example(
+    example: PreferenceExample,
+    tokenizer: Any | None = None,
+    *,
+    runtime_protocol_alignment: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    system_prompt_version: Literal["v1", "route_v2"] = "v1",
+) -> dict[str, Any]:
     """Convert the strict project schema to explicit conversational DPO."""
 
+    if not runtime_protocol_alignment:
+        return {
+            "prompt": [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是校园问答助手。只给出可观察的答案或 JSON 工具调用。"
+                    ),
+                },
+                {"role": "user", "content": example.prompt},
+            ],
+            "chosen": [{"role": "assistant", "content": example.chosen}],
+            "rejected": [{"role": "assistant", "content": example.rejected}],
+            "label_source": example.label_source,
+        }
+    if tokenizer is None or tools is None:
+        raise ValueError("runtime protocol alignment requires tokenizer and tools")
+    from chatseu.agent.runtime import build_system_message
+
+    messages = [message.model_dump(mode="json") for message in example.prompt_messages]
+    if not messages:
+        messages = [{"role": "user", "content": example.prompt}]
+    messages.insert(
+        0,
+        {
+            "role": "system",
+            "content": build_system_message(
+                example.evidence, version=system_prompt_version
+            ),
+        },
+    )
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        tools=tools,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
     return {
-        "prompt": [
-            {
-                "role": "system",
-                "content": "你是校园问答助手。只给出可观察的答案或 JSON 工具调用。",
-            },
-            {"role": "user", "content": example.prompt},
-        ],
-        "chosen": [{"role": "assistant", "content": example.chosen}],
-        "rejected": [{"role": "assistant", "content": example.rejected}],
+        "prompt": prompt,
+        "chosen": example.chosen,
+        "rejected": example.rejected,
         "label_source": example.label_source,
     }
 
@@ -63,6 +112,19 @@ def _filter_examples(
     return [example for example in examples if example.label_source == label_filter]
 
 
+def _activate_train_adapter(model: Any) -> int:
+    """Restore the train adapter after loading a frozen reference adapter."""
+
+    model.set_adapter("default", inference_mode=False)
+    model.train()
+    trainable = sum(
+        parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+    )
+    if trainable == 0:
+        raise RuntimeError("DPO train adapter has no trainable parameters")
+    return trainable
+
+
 def run_dpo(
     cfg: DPOTrainingConfig,
     *,
@@ -72,7 +134,7 @@ def run_dpo(
     max_steps: int = -1,
     dataset_limit: int | None = None,
 ) -> dict[str, float]:
-    """Run DPO with one quantized base and adapter-disabled reference passes."""
+    """Run DPO against an explicit frozen copy of the source SFT adapter."""
 
     import torch
     from datasets import Dataset
@@ -84,6 +146,8 @@ def run_dpo(
         set_seed,
     )
     from trl import DPOConfig, DPOTrainer
+
+    from chatseu.tools.registry import build_default_registry
 
     set_python_seed(cfg.seed)
     set_seed(cfg.seed)
@@ -113,8 +177,15 @@ def run_dpo(
         device_map={"": 0},
     )
     base.config.use_cache = False
-    base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True)
+    base = prepare_model_for_kbit_training(
+        base, use_gradient_checkpointing=cfg.gradient_checkpointing
+    )
     model = PeftModel.from_pretrained(base, adapter, is_trainable=True)
+    model.load_adapter(adapter, adapter_name="reference", is_trainable=False)
+    trainable_parameters = _activate_train_adapter(model)
+    tool_schemas = (
+        build_default_registry().schemas() if cfg.runtime_protocol_alignment else None
+    )
     args = DPOConfig(
         output_dir=str(destination),
         max_length=cfg.max_length,
@@ -129,17 +200,30 @@ def run_dpo(
         save_strategy="no",
         eval_strategy="no",
         bf16=True,
-        gradient_checkpointing=True,
+        gradient_checkpointing=cfg.gradient_checkpointing,
         optim="paged_adamw_8bit",
         report_to="none",
         seed=cfg.seed,
         data_seed=cfg.seed,
+        model_adapter_name="default",
+        ref_adapter_name="reference",
     )
     trainer = DPOTrainer(
         model=model,
         ref_model=None,
         args=args,
-        train_dataset=Dataset.from_list([format_dpo_example(item) for item in examples]),
+        train_dataset=Dataset.from_list(
+            [
+                format_dpo_example(
+                    item,
+                    tokenizer=tokenizer,
+                    runtime_protocol_alignment=cfg.runtime_protocol_alignment,
+                    tools=tool_schemas,
+                    system_prompt_version=cfg.system_prompt_version,
+                )
+                for item in examples
+            ]
+        ),
         processing_class=tokenizer,
     )
     result = trainer.train()
@@ -171,6 +255,8 @@ def run_dpo(
             for label in ("human", "rule")
         },
         "source_adapter_sha256": sha256_file(adapter / "adapter_model.safetensors"),
+        "reference_policy": "frozen_sft_adapter",
+        "trainable_parameters": trainable_parameters,
     }
     write_run_manifest(
         destination,

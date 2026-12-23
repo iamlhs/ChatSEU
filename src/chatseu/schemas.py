@@ -47,7 +47,7 @@ class SFTExample(StrictModel):
     evidence: list[Evidence] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def require_user_and_assistant_messages(self) -> "SFTExample":
+    def require_user_and_assistant_messages(self) -> SFTExample:
         """Ensure each example has both an input and a trainable target turn."""
 
         roles = {message.role for message in self.messages}
@@ -65,12 +65,14 @@ class PreferenceExample(StrictModel):
     id: str = Field(min_length=1)
     template_family: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
+    prompt_messages: list[ChatMessage] = Field(default_factory=list)
+    evidence: list[Evidence] = Field(default_factory=list)
     chosen: str = Field(min_length=1)
     rejected: str = Field(min_length=1)
     label_source: Literal["human", "rule"]
 
     @model_validator(mode="after")
-    def require_distinct_responses(self) -> "PreferenceExample":
+    def require_distinct_responses(self) -> PreferenceExample:
         """Prevent degenerate preference pairs from entering DPO training."""
 
         if self.chosen == self.rejected:

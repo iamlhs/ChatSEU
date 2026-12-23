@@ -83,6 +83,9 @@ def main() -> None:
     parser.add_argument("--checkpoint")
     parser.add_argument("--source-manifest", type=Path, default=Path("data/sources/manifest.yaml"))
     parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument(
+        "--system-prompt-version", choices=["v1", "route_v2"], default="v1"
+    )
     args = parser.parse_args()
     cases = read_jsonl(args.cases, EvalCase)
     if args.gateway == "fake":
@@ -98,6 +101,7 @@ def main() -> None:
             ),
             build_default_registry(),
             LocalRetriever(load_documents(args.source_manifest)),
+            system_prompt_version=args.system_prompt_version,
         )
         checkpoint = args.checkpoint or (str(args.adapter) if args.adapter else args.model)
     report = evaluate_cases(cases, runner, checkpoint=checkpoint, seed=args.seed)

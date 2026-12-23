@@ -13,6 +13,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--size", type=int, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--eval-size", type=int, default=15)
+    parser.add_argument("--preference-size", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--force", action="store_true")
     return parser.parse_args()
@@ -25,6 +26,7 @@ def main() -> None:
         size=args.size,
         seed=args.seed,
         eval_size=args.eval_size,
+        preference_size=args.preference_size,
         force=args.force,
     )
     print(

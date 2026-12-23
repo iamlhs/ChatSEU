@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,6 +17,7 @@ class ToolResult(StrictModel):
     data: Any | None = None
     error_code: str | None = None
     message: str | None = None
+    provenance: Literal["synthetic_mock"] | None = None
 
 
 class ToolSpec(StrictModel):

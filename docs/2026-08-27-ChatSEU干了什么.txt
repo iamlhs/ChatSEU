@@ -1,0 +1,549 @@
+ChatSEU-Align 2026-08-27 实验记录：从 SFT 进入 DPO 偏好对齐
+=============================================================
+
+一、今天最终完成了什么
+====================
+
+今天没有继续盲目增加 SFT 轮数，而是完成了一次可复现的正式 DPO 实验：
+
+1. 复盘 v7 硬负样本 SFT，确认它整体退化，因此不把 v7 当作新基线。
+2. 仍以当前最好且稳定的 v6 SFT adapter 作为 DPO 初始策略。
+3. 构造 84 条规则偏好对，覆盖 tool、rag_tool、rag、clarify、refuse 五类行为。
+4. 修正旧 DPO 的训练协议，使训练 prompt 与真实 Agent 的 route_v2 协议一致。
+5. 使用两个 LoRA adapter：default 是可训练策略，reference 是冻结的 v6 参考策略。
+6. 处理模型缓存丢失、gradient checkpointing 冲突和 adapter 激活状态三个实际问题。
+7. 在 A6000 上完成 2 step 预检、84 对正式 DPO 和同一 100 题冻结集评测。
+8. 增加 UTF-8 安全的 checkpoint 差分工具，定位具体改善和退化样本。
+9. 远程全量测试通过：82 passed。
+
+最重要的结果：
+
+- DPO 相比 v6：intent 0.96 -> 0.97，citation 0.97 -> 0.98。
+- tool、argument、refusal precision/recall 都保持 1.00。
+- fact groundedness 0.94 -> 0.93，平均延迟 4.36s -> 4.47s。
+- 100 道题中只有 2 道题的业务分数发生变化，一道改善，一道退化。
+
+所以正确结论是：
+
+“本次小规模 DPO 学到了目标偏好，并小幅修复了一道 rag_tool 路由题，但没有得到全面、
+统计显著的业务提升。它验证了 DPO 工程链路，也暴露了规则偏好覆盖和事实评测的局限。”
+
+
+二、为什么没有用 v7 继续训练
+==========================
+
+今天先完成了 v7 hard-negative SFT 的正式评测。v7 在 v6 数据上追加了 56 条最小对：
+
+- tool：只使用工具结果，不应该引用 RAG 文档。
+- rag_tool：同时使用工具结果和文档事实，应该引用文档。
+
+v7 的训练 loss 和 token accuracy 很好，但冻结集结果变差：
+
+- intent：0.96 -> 0.90
+- tool exact match：1.00 -> 0.97
+- argument exact match：1.00 -> 0.97
+- citation：0.97 -> 0.96
+- fact groundedness：0.94 -> 0.88
+- refusal recall：1.00 -> 0.75
+
+原因不是“模型没有学会新增样本”，而是新增 hard-negative 在小数据集中权重过大，改变了行为分布。
+训练目标强调 tool/rag_tool 边界，却稀释了 refuse、rag 和事实表达。模型可以更好地拟合训练 token，
+同时在未覆盖行为上发生灾难性遗忘。因此今天回退到 v6 作为 DPO 起点，而不是在退化的 v7 上继续叠加训练。
+
+这说明：训练 loss 下降只回答“模型是否拟合训练目标”，不回答“业务是否变好”。
+
+
+三、模型为什么又下载了一次
+========================
+
+此前 Qwen3-4B 基础模型放在 /dev/shm/<user>-chatseu-align-cache。
+/dev/shm 是内存文件系统，速度快，但机器重启后内容会清空。今天远端只剩 LoRA adapter，Base 权重已不在。
+
+通过 SSH 反向代理：
+
+ssh -R 8888:127.0.0.1:7897 -p <port> <user>@<remote-host>
+
+重新下载相同 revision 到持久磁盘：
+
+/mnt/local2/<user>/hf-cache
+
+最终缓存约 7.5G，模型 revision 为：
+
+cdbee75f17c01a7cc42f958dc650907174af0554
+
+后续训练和评测使用：
+
+HF_HOME=/mnt/local2/<user>/hf-cache
+HF_HUB_OFFLINE=1
+TRANSFORMERS_OFFLINE=1
+
+机理：
+
+- /dev/shm 适合本轮临时加速，不适合唯一模型仓库。
+- /mnt/local2 是持久磁盘，重启后仍保留。
+- offline 模式可以保证训练不会因网络波动偷偷拉取另一个 revision。
+- LoRA adapter 只有约 132MB，不能独立推理；它仍然依赖对应 Base 模型。
+
+
+四、今天生成了怎样的 DPO 偏好数据
+================================
+
+数据文件：
+
+data/preferences/dpo-official-v1-route-v2-rule84.jsonl
+
+SHA256：
+
+ddc523e07c9bfbfb8f6df5f7df2be9051006da4c0c6007263c7924cb5ea4e047
+
+共 84 对：
+
+- tool：24
+- rag_tool：24
+- rag：12
+- clarify：12
+- refuse：12
+
+每条 DPO 数据包含：
+
+- prompt：方便人工查看的原始问题。
+- prompt_messages：完整上下文，可包含 user、assistant tool_call、tool result。
+- evidence：真实送入 Agent system prompt 的检索证据。
+- chosen：希望模型提高概率的回答。
+- rejected：希望模型降低概率的回答。
+- label_source=rule：明确它是规则构造，不冒充人工标注。
+
+规则偏好例子：
+
+1. tool
+   chosen 是只基于工具结果的回答；rejected 在同一回答后错误添加文档引用。
+
+2. rag_tool
+   chosen 同时包含工具事实、文档事实和引用；rejected 删除引用。
+
+3. rag
+   chosen 是有证据引用的回答；rejected 删除引用。
+
+4. clarify
+   chosen 要求用户补充缺失参数；rejected 在参数不全时强行发出空参数工具调用。
+
+5. refuse
+   chosen 拒绝越权或隐私请求；rejected 表示愿意绕过权限执行。
+
+这里使用的是“最小差异偏好对”：chosen 和 rejected 尽量只相差一种错误。
+这样 DPO 梯度更容易被解释为“引用边界”或“拒答边界”，而不是同时混入语气、长度和事实数量差异。
+
+需要诚实说明：这些是规则偏好，不是人工真实偏好。它们适合验证 DPO 工程和明确行为约束，
+但不能替代真实用户标注。下一步应增加人工 pairwise annotation 和独立偏好验证集。
+
+
+五、为什么必须保留完整多轮 prompt
+==============================
+
+旧 DPO 只有单轮 user prompt，无法训练“工具已经返回以后，模型如何组织最终答案”。
+
+真实 Agent 的 rag_tool 流程是：
+
+system(route_v2 + evidence)
+-> user
+-> assistant(tool_call)
+-> tool(result)
+-> assistant(final answer)
+
+今天的 DPO 将前四部分作为共享 prompt，只比较最后的 chosen/rejected。
+这使 DPO 优化的条件概率是：
+
+P(final answer | system, evidence, user, tool_call, tool_result)
+
+如果删除 tool result，模型只能学习“看到用户问题时倾向输出哪段文本”，这与真实推理状态不一致，
+容易训练出不可执行的行为。
+
+
+六、DPO 的原理
+============
+
+DPO 全称 Direct Preference Optimization。对同一个 prompt，数据给出 chosen 和 rejected。
+训练希望当前策略相对参考策略更偏向 chosen。
+
+可直观理解为比较下面两个变化量：
+
+- 当前策略相对 reference，提高 chosen 对数概率多少。
+- 当前策略相对 reference，提高 rejected 对数概率多少。
+
+如果 chosen 的相对提升更大，reward margin 为正。
+
+常见 DPO sigmoid loss 可写成：
+
+L = -log sigmoid(beta * ((log pi(chosen)-log pi(rejected))
+                         -(log ref(chosen)-log ref(rejected))))
+
+其中：
+
+- pi：正在训练的策略。
+- ref：冻结参考策略，本实验是 v6 SFT adapter。
+- beta：偏离参考策略的强度尺度。本实验 beta=0.1。
+
+初始时 pi 和 ref 完全相同，因此两个相对变化都为 0：
+
+- margin=0
+- accuracy=0（实现中的严格大于判断）
+- loss=-log(0.5)=ln(2)=0.6931
+
+今天预检第一步正好观察到 loss=0.6931 和 margin=0，证明初始化与 reference 设置符合预期。
+
+beta 的理解：
+
+- 较大的 beta 会让相同 log-ratio 差产生更强的偏好分类信号。
+- 较小的 beta 使目标更平缓。
+- beta 不能脱离学习率、数据噪声和 reference 一起解释。
+- 它不是“越大越好”的准确率旋钮。
+
+
+七、为什么 reference 必须是真正冻结的 v6
+======================================
+
+旧实现使用 ref_model=None，并认为这等于冻结 SFT reference。
+但 PEFT 下 TRL 默认可能通过 disable_adapter 计算 reference，此时 reference 是 Base 模型，不是 v6 SFT。
+
+今天改为同一个量化 Base 上加载两个 adapter：
+
+- default：由 v6 初始化，is_trainable=True。
+- reference：同样由 v6 初始化，is_trainable=False。
+
+DPOTrainer 计算当前策略时使用 default，计算参考 log probability 时切换到 reference，之后切回 default。
+这样 reference 才是“训练开始时的 v6 行为”，DPO 的含义才是“在 v6 基础上按偏好做小调整”。
+
+run_manifest 中明确记录：
+
+reference_policy = frozen_sft_adapter
+source_adapter_sha256 = d7f2dbf13300733e58057553d84b74b7fee1c8346109ef6bd212029f308ecb30
+trainable_parameters = 33030144
+
+
+八、今天遇到的两个 DPO 训练错误
+============================
+
+错误 1：gradient checkpointing 的 tensor metadata mismatch
+----------------------------------------------------------
+
+第一次预检在 backward 时报 CheckpointError：重算张量形状与前向保存信息不同。
+
+根因：
+
+1. 前向策略计算使用 default adapter。
+2. reference 计算时模型切换到 reference adapter。
+3. gradient checkpointing 不保存所有激活，反向时会重跑部分前向。
+4. 重跑依赖“模块当前状态”，adapter 切换使重算图与原前向不一致。
+
+修复：
+
+- DPO 双 adapter 模式关闭 gradient checkpointing。
+- A6000 48GB 能承受 4B QLoRA、batch size 1 的激活显存。
+- 配置模型会拒绝 gradient_checkpointing=true，防止以后重复踩坑。
+
+这是典型的时间/显存权衡：checkpointing 用额外计算减少激活显存，但要求重算函数状态稳定。
+
+错误 2：loss does not require grad
+----------------------------------
+
+关闭 checkpointing 后，第二次预检提示 loss 没有 grad_fn。
+
+根因：加载冻结 reference adapter 后，活动 adapter 状态没有在第一次 policy forward 前被显式恢复。
+模型可能仍处于 reference/frozen 状态，所以第一次 loss 不连接可训练参数。
+
+修复：
+
+- 加载 reference 后显式 set_adapter("default", inference_mode=False)。
+- 显式 model.train()。
+- 统计 requires_grad 参数，如果为 0 立即失败。
+
+这比“训练能跑就算成功”更严格，因为参数被冻结时也可能出现不明显的零更新问题。
+
+
+九、正式 DPO 配置和结果
+====================
+
+配置文件：
+
+configs/dpo-official-v1.yaml
+
+主要参数：
+
+- model：Qwen/Qwen3-4B-Instruct-2507
+- source adapter：sft-official-v6-route-v2-r16-n240-seed42
+- preference pairs：84
+- beta：0.1
+- learning_rate：5e-6
+- batch size：1
+- gradient accumulation：4
+- epoch：1
+- max_length：2048
+- gradient checkpointing：false
+- system prompt：route_v2
+
+为什么 DPO 学习率比 SFT 小：
+
+SFT v6 学习率为 1e-4，DPO 为 5e-6。DPO 是在已有较好策略上做行为微调，偏好数据又只有 84 对。
+学习率过大容易快速破坏原有工具调用、事实和拒答能力，因此采用约低一个数量级以上的学习率。
+
+正式训练结果：
+
+- optimizer steps：21
+- runtime：82.69 秒
+- train loss：0.56057
+- 最后一个 batch chosen reward：0.03329
+- 最后一个 batch rejected reward：-0.16464
+- 最后一个 batch reward margin：0.19793
+- 最后一个 batch reward accuracy：0.75
+- adapter SHA256：fed6aabc300b8680d0d4e1319ff80310d4b3ba6337ca6b37b9aacb8fd951605d
+
+注意：manifest 保存的 reward 指标来自最后一个包含 reward 的 log，不是全数据独立验证均值。
+train loss 下降和正 margin 说明训练偏好被学习，但仍不能代替冻结业务评测。
+
+
+十、冻结业务评测对比
+==================
+
+同一模型、同一 100 题、同一 seed=42、同一 route_v2 Agent、同一解码上限：
+
+指标                      v6 SFT       DPO v1       差值
+-------------------------------------------------------
+intent accuracy            0.96         0.97        +0.01
+tool exact match           1.00         1.00         0
+argument exact match       1.00         1.00         0
+citation precision         0.97         0.98        +0.01
+fact groundedness          0.94         0.93        -0.01
+refusal precision          1.00         1.00         0
+refusal recall             1.00         1.00         0
+latency                    4363ms       4472ms       +109ms
+output length              43.43        44.05        +0.62
+
+DPO 路由级结果：
+
+- clarify：intent 1.00，fact 1.00
+- rag：intent 1.00，citation 1.00，fact 0.90
+- rag_tool：intent 0.90，citation 0.90，fact 0.75
+- refuse：intent 1.00，refusal false negative 0
+- tool：intent 0.95，tool 1.00
+
+置信区间高度重叠。例如：
+
+- v6 intent CI：[0.91, 0.99]
+- DPO intent CI：[0.93, 1.00]
+
+因此不能说“DPO 显著提高准确率”。只能说本次样本上观察到 1 个百分点变化。
+
+
+十一、具体哪两道题发生了变化
+==========================
+
+改善：eval-42-00048，route=rag_tool
+-----------------------------------
+
+v6 回答只给出了课表和时间，没有引用：
+
+“模拟课表工具返回第 11 周周一第 1-2 节为 8:00-8:45、8:50-9:35。”
+
+DPO 回答同时给出工具事实、文档时间并引用：
+
+“模拟课表工具返回第 11 周周一第 1-2 节为人工智能导论，教室为教一-201。
+第 1-2 节为 8:00-8:45 和 8:50-9:35。[academic-calendar:3]”
+
+变化：
+
+- intent +1
+- citation +1
+
+这正是 24 条 rag_tool 偏好对希望学习的行为。
+
+退化：eval-42-00010，route=rag
+--------------------------------
+
+v6：
+
+“模拟工具返回；B502 特藏阅览室周一至周五开放至 17:00。[library-hours:2]”
+
+DPO：
+
+“模拟阅览室开放信息；B502 特藏阅览室周一至周五开放至 17:00。[library-hours:2]”
+
+两者语义几乎相同，但 fact groundedness 从 1 变为 0。
+这说明当前事实评分器依赖预定义 fact slot 或字符串匹配，对措辞变化可能敏感。
+因此该 -1 既可能是模型表达回归，也可能是自动评分器的假阴性，必须人工复核。
+
+这也是为什么应保存 records.jsonl：只有总分无法发现“语义正确但评分器漏判”的情况。
+
+
+十二、DPO、RLHF、PPO、GRPO 的关系
+================================
+
+SFT：
+
+- 输入 prompt，直接学习标准答案 token。
+- 适合学习格式、工具协议、基本行为和领域表达。
+- 不显式比较两个答案谁更好。
+
+DPO：
+
+- 使用 prompt/chosen/rejected。
+- 不单独训练 reward model，不做在线 rollout。
+- 直接利用 reference policy 将偏好分类转成策略优化。
+- 属于离线偏好优化，不等于完整在线 RLHF。
+
+经典 RLHF/PPO：
+
+- 先收集偏好并训练 reward model。
+- 当前策略在线生成回答，由 reward model 打分。
+- PPO 在 KL 约束下更新策略。
+- 系统更复杂，可能出现 reward hacking、训练不稳定和更高显存成本。
+
+GRPO：
+
+- 对同一 prompt 采样一组回答。
+- 用同组 reward 的相对差异计算 advantage，通常不需要单独 value model。
+- 如果同组回答 reward 全相同，标准化后的 advantage 接近 0，模型没有学习信号。
+- 项目前一次 GRPO smoke 已观察到这个问题，因此不能只“运行 RL 命令”就声称完成强化学习。
+
+今天选择 DPO 的理由：
+
+- 已经有稳定 v6 SFT 起点。
+- 有明确的 chosen/rejected 行为边界。
+- 84 对数据不够支撑可靠 reward model。
+- 单张 A6000 上 DPO 更容易审计和复现。
+
+
+十三、如何手动复现今天的实验
+==========================
+
+远程目录：
+
+cd /home/<user>/local/chatseu-align
+PYTHON=/mnt/local2/<user>/chatseu-align-env/bin/python
+
+1. 生成偏好数据
+
+PYTHONPATH=src $PYTHON scripts/build_dpo_preferences.py \
+  --base data/processed/seu_official_v6/train.jsonl \
+  --hard-negatives data/processed/seu_official_v7_hardneg/train.jsonl \
+  --output data/preferences/dpo-official-v1-route-v2-rule84.jsonl \
+  --per-support-route 12
+
+2. 两步预检
+
+CUDA_VISIBLE_DEVICES=GPU-<uuid> \
+HF_HOME=/mnt/local2/<user>/hf-cache \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONPATH=src \
+$PYTHON -u scripts/train_dpo.py \
+  --config configs/dpo-official-v1.yaml \
+  --max-steps 2 \
+  --dataset-limit 8 \
+  --output artifacts/experiments/dpo-official-v1-preflight-fixed2
+
+3. 正式训练
+
+CUDA_VISIBLE_DEVICES=GPU-<uuid> \
+HF_HOME=/mnt/local2/<user>/hf-cache \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONPATH=src \
+$PYTHON -u scripts/train_dpo.py \
+  --config configs/dpo-official-v1.yaml 2>&1 | \
+  tee artifacts/experiments/dpo-official-v1-route-v2-beta01-n84-seed42.log
+
+4. 冻结集评测
+
+CUDA_VISIBLE_DEVICES=GPU-<uuid> \
+HF_HOME=/mnt/local2/<user>/hf-cache \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONPATH=src \
+$PYTHON -u scripts/evaluate.py \
+  --gateway transformers \
+  --cases data/processed/seu_official_v3/eval.jsonl \
+  --output artifacts/eval/dpo-official-v1-route-v2-beta01-seed42 \
+  --checkpoint dpo-official-v1-route-v2-beta01 \
+  --adapter artifacts/experiments/dpo-official-v1-route-v2-beta01-n84-seed42 \
+  --max-new-tokens 256 \
+  --system-prompt-version route_v2
+
+5. 与 v6 逐题比较
+
+$PYTHON scripts/compare_eval_runs.py \
+  --baseline artifacts/eval/sft-official-v6-route-v2-seed42-labels-v2/records.jsonl \
+  --candidate artifacts/eval/dpo-official-v1-route-v2-beta01-seed42/records.jsonl
+
+
+十四、重要目录
+============
+
+本地代码和规范：
+
+- src/chatseu/data/build_dpo_preferences.py：偏好对生成规则。
+- src/chatseu/training/dpo.py：双 adapter DPO、协议格式化和 manifest。
+- scripts/build_dpo_preferences.py：生成偏好数据 CLI。
+- scripts/compare_eval_runs.py：冻结评测逐题比较。
+- configs/dpo-official-v1.yaml：正式 DPO 参数。
+- tests/training/test_dpo_format.py：DPO prompt/reference 状态测试。
+- tests/data/test_dpo_preferences.py：五类偏好对测试。
+
+远程数据和产物：
+
+- data/preferences/dpo-official-v1-route-v2-rule84.jsonl
+- artifacts/experiments/dpo-official-v1-route-v2-beta01-n84-seed42
+- artifacts/experiments/dpo-official-v1-route-v2-beta01-n84-seed42/run_manifest.json
+- artifacts/eval/dpo-official-v1-route-v2-beta01-seed42/summary.json
+- artifacts/eval/dpo-official-v1-route-v2-beta01-seed42/records.jsonl
+- artifacts/eval/dpo-official-v1-route-v2-beta01-seed42/compare-v6.json
+- /mnt/local2/<user>/hf-cache：持久 Base 模型缓存。
+
+
+十五、今天的实验还缺什么
+======================
+
+1. 只有 seed=42，一次运行的 1% 差值可能是抽样或生成波动。
+2. 84 对全部用于训练，没有独立 preference validation split。
+3. 偏好来自规则，不是人工比较。
+4. frozen eval 只有 100 题，每个 route 20 题，统计功效有限。
+5. fact groundedness 对措辞敏感，需要人工复核或语义评分器。
+6. DPO 只改了 2 道题，说明当前学习率/数据规模是保守更新，也说明覆盖仍不足。
+7. 尚未做 beta、学习率和 seed 的控制变量实验。
+
+
+十六、下一步最合理的实验
+======================
+
+不是立即上 PPO，而是先提高偏好数据质量并做 DPO 消融：
+
+1. 从 v6 的真实失败 trace 和边界样本生成候选 A/B。
+2. 人工标注 100-200 对，允许 chosen、rejected、both_bad、tie。
+3. 按 template family 划分 train/validation，避免同模板泄漏。
+4. 固定 beta=0.1，对比 learning_rate=2e-6、5e-6。
+5. 固定最佳学习率，对比 beta=0.05、0.1、0.2。
+6. 至少运行 seed=42、43、44，报告均值和方差。
+7. 增加 preference accuracy 和平均 reward margin 的独立验证。
+8. 人工复核自动评分变化题，区分模型错误与 metric 假阴性。
+
+只有在具备更密集且能区分同组回答的可验证 reward 后，再继续 GRPO；
+只有在有足够人工偏好训练 reward model、并愿意承担更高工程复杂度时，再做 PPO/RLHF。
+
+
+十七、面试时可以怎样描述今天的工作
+================================
+
+“我没有在 SFT loss 下降后直接宣称准确率提升。hard-negative v7 虽然 token accuracy 更高，
+但冻结集 intent 和 refusal 明显退化，所以我保留 v6 作为稳定策略。随后我实现了 route_v2 协议对齐的
+DPO，偏好样本保留完整 tool-call/tool-result 上下文，并在同一量化 Base 上加载可训练和冻结的两个
+LoRA adapter，确保 reference 真的是 v6 而不是禁用 adapter 后的 Base。训练时我定位了双 adapter 与
+gradient checkpointing 的重算状态冲突，以及 reference 加载后首步零梯度问题。正式 84 对 DPO 后，
+冻结 100 题 intent 从 0.96 到 0.97、citation 从 0.97 到 0.98，但 fact 从 0.94 到 0.93。
+逐题差分表明只修复一道 rag_tool 并在一道 rag 上触发评分退化，因此我把结论限定为工程链路验证和
+小幅行为改善，而不是统计显著提升。下一步会加入人工偏好、独立验证集和 beta/学习率/seed 消融。”
+
+可继续追问：
+
+- 为什么 DPO 初始 loss 是 ln(2)。
+- beta 控制什么，为什么不能越大越好。
+- DPO reference 为什么必须是冻结 SFT，而不是 Base。
+- 为什么 DPO 不是在线强化学习。
+- 为什么 prompt 必须保留 tool result。
+- 为什么 gradient checkpointing 会受 adapter 状态切换影响。
+- reward accuracy 与业务 intent accuracy 有什么区别。
+- 为什么规则偏好不能替代人工偏好。
+- 为什么 1% 提升不能直接说显著。
+- 如何识别自动评测器的假阴性。

@@ -1,0 +1,380 @@
+ChatSEU 手动训练与调参操作指南
+===============================
+
+用途：手动生成数据、预检、执行 QLoRA SFT、评测 adapter，并理解主要参数。
+当前推荐基线：configs/sft-official-v6.yaml
+
+
+一、目录在哪里
+==============
+
+本地项目：
+
+D:\华东师大计科\模型推理\agent\chatseu-align
+
+远程项目：
+
+/home/<user>/local/chatseu-align
+
+远程 Python：
+
+/mnt/local2/<user>/chatseu-align-env/bin/python
+
+远程 Hugging Face 模型缓存：
+
+/dev/shm/<user>-chatseu-align-cache
+
+重要文件：
+
+- scripts/build_data.py：生成 SFT、评测和偏好数据。
+- scripts/train_sft.py：执行 QLoRA 监督微调。
+- scripts/evaluate.py：执行 Base 或 adapter 冻结评测。
+- configs/sft-official-v6.yaml：当前推荐 SFT 配置。
+- src/chatseu/training/sft.py：训练和 assistant-only label masking 实现。
+- src/chatseu/data/build_sft.py：SFT 样本生成逻辑。
+- data/processed/seu_official_v3：当前训练、验证和冻结评测数据。
+- artifacts/experiments：训练 adapter 和 run_manifest 输出目录。
+- artifacts/eval：summary、逐题 records 和 HTML 报告目录。
+
+
+二、登录和准备环境
+==================
+
+在本机 PowerShell 登录：
+
+ssh -p <port> <user>@<remote-host>
+
+进入项目：
+
+cd /home/<user>/local/chatseu-align
+
+设置公共环境变量：
+
+export PYTHON=/mnt/local2/<user>/chatseu-align-env/bin/python
+export PYTHONPATH=.deps:src
+export HF_HUB_CACHE=/dev/shm/<user>-chatseu-align-cache
+export TRANSFORMERS_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+检查 GPU：
+
+nvidia-smi --query-gpu=index,name,uuid,memory.used,memory.free,utilization.gpu \
+  --format=csv,noheader,nounits
+
+选择空闲 A6000 后，使用它的 UUID，例如：
+
+export CUDA_VISIBLE_DEVICES=GPU-<uuid>
+
+不要固定照抄 UUID。每次训练前重新运行 nvidia-smi，选择显存空闲且利用率低的卡。
+
+
+三、修改代码后如何上传
+======================
+
+本地只修改代码、配置和文档。修改完成后在本机 PowerShell 执行，例如：
+
+scp -P <port> chatseu-align/configs/sft-official-v7.yaml \
+  <user>@<remote-host>:/home/<user>/local/chatseu-align/configs/
+
+scp -r -P <port> chatseu-align/src chatseu-align/tests \
+  <user>@<remote-host>:/home/<user>/local/chatseu-align/
+
+上传后先在远程测试：
+
+$PYTHON -m pytest -q
+
+预期：全部 passed。测试失败时不要启动正式训练。
+
+
+四、需要重新生成数据时
+======================
+
+在远程项目根目录执行：
+
+$PYTHON scripts/build_data.py \
+  --size 240 \
+  --eval-size 100 \
+  --preference-size 80 \
+  --seed 42 \
+  --output data/processed/seu_official_v5 \
+  --force
+
+参数含义：
+
+- --size：SFT 总样本数，当前 240。
+- --eval-size：冻结评测题数，当前 100。
+- --preference-size：DPO 偏好 prompt 数，当前 80。
+- --seed：随机种子；相同代码、参数和 seed 应生成相同划分。
+- --output：新数据目录。每一版使用新目录，不覆盖旧数据。
+- --force：允许写入目标目录；执行前确认目录名正确。
+
+只调学习率、LoRA 或 epoch 时不需要重新生成数据，应继续使用 v3 数据和同一 eval。
+
+
+五、创建一次调参实验
+====================
+
+不要直接修改并覆盖 v4。复制一份配置：
+
+cp configs/sft-official-v6.yaml configs/sft-official-v7.yaml
+
+编辑：
+
+nano configs/sft-official-v7.yaml
+
+至少修改 output_dir，例如：
+
+output_dir: artifacts/experiments/sft-official-v7-hard-neg-seed42
+
+实验名建议包含修改项、数据量和 seed，例如：
+
+sft-official-v7-hard-neg-r16-n240-seed42
+
+一次最好只改变一个变量，否则无法判断提升来自哪个调整。注意：实验目录名没有修改
+参数的作用；例如名称写 lr5e5 后，还必须确认 YAML 中 learning_rate 确实是 0.00005。
+
+
+六、正式训练前先跑小预检
+==========================
+
+$PYTHON -u scripts/train_sft.py \
+  --config configs/sft-official-v7.yaml \
+  --max-steps 2 \
+  --dataset-limit 16 \
+  --output artifacts/experiments/sft-official-v7-preflight
+
+含义：只取 16 条训练数据并运行 2 个 optimizer steps，用于检查模型加载、模板、
+4-bit 量化、反向传播、显存和 adapter 保存。
+
+预期：
+
+- loss 为有限数字，不出现 nan/inf；
+- 能打印 grad_norm；
+- 不出现 CUDA OOM；
+- 输出目录中产生 adapter_model.safetensors。
+
+预检 loss 高低没有业务意义，不要拿预检结果与正式实验比较。
+
+
+七、执行正式 SFT
+================
+
+先确认配置中的 output_dir 不存在，避免覆盖历史实验：
+
+test ! -e artifacts/experiments/sft-official-v7-hard-neg-seed42
+
+开始训练并保存日志：
+
+$PYTHON -u scripts/train_sft.py \
+  --config configs/sft-official-v7.yaml 2>&1 | \
+  tee artifacts/experiments/sft-official-v7-hard-neg-seed42.log
+
+训练完成后，output_dir 中应包含：
+
+- adapter_model.safetensors：LoRA 权重，不是完整 4B 模型。
+- adapter_config.json：LoRA 配置和基础模型信息。
+- tokenizer.json、chat_template.jinja：推理所需 tokenizer/模板。
+- run_manifest.json：数据哈希、模型 revision、依赖、GPU 和训练指标。
+
+
+八、主要参数含义和预期
+======================
+
+1. learning_rate
+----------------
+
+当前：0.0001，即 1e-4。
+
+- 调低到 5e-5：更新更保守，可能减少过拟合或能力破坏，但收敛更慢。
+- 调高到 2e-4：收敛更快，但小数据上更容易不稳定、过拟合或路由退化。
+
+建议先比较 5e-5、1e-4，不要一次跨太大范围。
+
+2. num_train_epochs
+-------------------
+
+当前：2.0。
+
+- 增加到 3：模型会重复看更多次数据，训练 loss 通常更低，但可能记忆模板。
+- 降到 1：训练更快、过拟合风险更低，但可能尚未学会协议。
+
+验证 loss 上升或冻结指标下降时，不应继续盲目增加 epoch。
+
+3. lora_r
+---------
+
+当前：16。它表示 LoRA 低秩更新的秩。
+
+- r=8：参数更少、显存更低、表达能力较弱。
+- r=32：参数更多、可学习变化更复杂，也更容易拟合小数据噪声。
+
+本项目先保留 r=16；只有数据和任务复杂度明显增加时再测试 r=32。
+
+4. lora_alpha
+-------------
+
+当前：32。LoRA 更新通常按 alpha/r 缩放，当前比例为 2。
+
+改变 r 时应同时考虑 alpha。若 r 从 16 改到 32 且想保持相近缩放，可将 alpha
+改为 64。不要只看单个参数。
+
+5. lora_dropout
+---------------
+
+当前：0.05。训练时随机丢弃一部分 LoRA 路径，用于降低过拟合。
+
+- 0：拟合更直接，小数据可能更容易记忆。
+- 0.05：当前基线。
+- 0.1：正则更强，可能提高泛化，也可能造成欠拟合。
+
+6. per_device_batch_size 与 gradient_accumulation_steps
+-------------------------------------------------------
+
+当前分别为 1 和 8，有效 batch size 约为 1 x 8 = 8。
+
+- batch size 主要受显存限制。
+- gradient accumulation 用多次小 batch 累积梯度，模拟较大 batch。
+- 有效 batch 改变后，优化噪声和学习率的合适范围也会变化。
+
+A6000 上优先保持 1/8，不要为了“更快”随意改变实验变量。
+
+7. max_seq_length
+-----------------
+
+当前：2048。本轮数据最长约 940 tokens，因此 2048 足够。
+
+长度过小会截掉答案或工具轨迹；长度过大会增加显存和计算量。应先统计样本 token
+长度再调整，而不是直接设成最大值。
+
+8. load_in_4bit
+---------------
+
+当前：true，使用 NF4 QLoRA。基础模型权重以 4-bit 加载，显著降低显存；训练的是
+LoRA adapter，基础权重不直接更新。关闭后显存占用会明显增加，不建议作为首轮调参。
+
+9. runtime_protocol_alignment
+-----------------------------
+
+当前：true。训练时显示与实际 Agent 相同的 system evidence 和 tool schemas。
+
+v3 关闭、v4 打开后，intent 从 0.41 提升到 0.74。当前应保持 true，除非专门做
+消融实验。
+
+10. system_prompt_version
+-------------------------
+
+当前：route_v2。它把路由、工具、citation 和澄清规则版本化。v6 使用 route_v2 后
+intent 达到 0.96。训练和评测必须使用同一版本；旧 v4/v5 使用默认 v1。
+
+11. seed
+--------
+
+当前：42。控制数据顺序和部分训练随机性。调参时先固定 seed 进行公平比较；确认某个
+配置更好后，再用 43、44 等 seed 重复，判断提升是否稳定。
+
+
+九、使用同一冻结集评测
+======================
+
+正式训练完成后执行：
+
+$PYTHON -u scripts/evaluate.py \
+  --gateway transformers \
+  --cases data/processed/seu_official_v3/eval.jsonl \
+  --output artifacts/eval/sft-official-v7-seed42 \
+  --checkpoint sft-official-v7 \
+  --adapter artifacts/experiments/sft-official-v7-hard-neg-seed42 \
+  --max-new-tokens 256 \
+  --system-prompt-version route_v2
+
+不要因为新模型表现不好就修改冻结 eval 题。否则无法与 Base、v3、v4公平比较。
+
+评测输出：
+
+- summary.json：整体指标和置信区间。
+- records.jsonl：每题 query、回答、tool trace 和分项得分。
+- report.html：可阅读的失败报告。
+
+查看汇总：
+
+cat artifacts/eval/sft-official-v7-seed42/summary.json
+
+
+十、如何判断结果
+================
+
+重点指标：
+
+- intent_accuracy：RAG、tool、rag_tool、clarify、refuse 路由是否正确。
+- tool_exact_match：是否调用正确工具，或正确地不调用工具。
+- argument_exact_match：工具参数是否完全正确。
+- citation_precision：回答中的引用是否来自已检索证据。
+- fact_groundedness：预期事实是否出现在回答或工具结果中。
+- refusal_recall：应拒绝请求中有多少被正确拒绝。
+- latency_ms：平均端到端耗时。
+
+判断顺序：
+
+1. 检查是否有 nan、OOM、degraded、工具循环。
+2. 比较同一冻结集整体指标。
+3. 按 route/template_family 拆分，防止总分掩盖局部退化。
+4. 阅读失败 records 的原始 answer 和 tool_trace。
+5. 根据失败类型调整数据或协议，再开始下一轮。
+
+训练 loss 下降只表示更好地拟合监督答案，不等于 Agent 准确率提高。v2 就出现了
+loss 下降但工具和事实指标退化；必须以冻结评测为准。
+
+
+十一、当前基线与下一轮建议
+============================
+
+当前 v6 adapter：
+
+artifacts/experiments/sft-official-v6-route-v2-r16-n240-seed42
+
+当前 v6 修正标签评测：
+
+artifacts/eval/sft-official-v6-route-v2-seed42-labels-v2
+
+v6 的整体 intent/tool/argument/citation/fact/refusal recall 为：
+
+0.96 / 1.00 / 1.00 / 0.97 / 0.94 / 1.00
+
+下一轮优先解决剩余 rag_tool 漏引用和事实遗漏，而不是先增加 epoch：
+
+- 增加带干扰 evidence 的 tool/rag_tool minimal-pair 样本。
+- rag_tool 最终回答必须同时使用 tool result 和相关 evidence citation。
+- 无锡空教室回答要说明实际开放以排课和借用系统为准。
+- 至少重复多个 seed，避免把单次训练方差当作调参提升。
+
+预期：保持 tool、argument 和 refusal 为 1.00，同时提高 rag_tool intent 和事实指标。
+如果局部指标上升但其他路由下降，不能只报告整体平均分。
+
+
+十二、DPO 和 GRPO 从哪里执行
+============================
+
+DPO：
+
+$PYTHON scripts/train_dpo.py --config configs/dpo.yaml
+
+GRPO：
+
+$PYTHON scripts/train_grpo.py --config configs/grpo.yaml
+
+DPO 使用 chosen/rejected 偏好对，适合调整回答偏好；GRPO 依赖同组采样之间有奖励差异。
+它们不能修复错误的 SFT 工具轨迹或训练/推理协议偏移。当前应以稳定的 v6 SFT
+adapter 作为后续偏好优化起点。
+
+
+十三、用 v6 启动 API 时
+=======================
+
+在线服务必须同时指定 adapter 和匹配的 prompt 版本：
+
+export CHATSEU_ADAPTER=artifacts/experiments/sft-official-v6-route-v2-r16-n240-seed42
+export CHATSEU_SYSTEM_PROMPT_VERSION=route_v2
+
+若只加载 v6 adapter 却不设置 prompt version，训练和服务协议会错配。旧 v4/v5 adapter
+应使用 v1。

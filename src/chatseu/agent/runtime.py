@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from pydantic import Field
 
-from chatseu.agent.parser import ActionParseError, DirectAction, ToolAction, parse_action
+from chatseu.agent.parser import (
+    ActionParseError,
+    DirectAction,
+    ToolAction,
+    parse_action,
+)
 from chatseu.model_gateway import ChatModel
 from chatseu.retrieval.index import LocalRetriever
 from chatseu.schemas import Evidence, StrictModel
@@ -32,6 +37,47 @@ class AgentResponse(StrictModel):
     tool_trace: list[ToolTrace] = Field(default_factory=list)
 
 
+SystemPromptVersion: TypeAlias = Literal["v1", "route_v2"]
+
+
+def build_system_message(
+    evidence: list[Evidence], *, version: SystemPromptVersion = "v1"
+) -> str:
+    """Render the evidence and tool-use contract shared by training and inference."""
+
+    records = [
+        {
+            "doc_id": item.doc_id,
+            "source_url": item.source_url,
+            "text": item.text,
+        }
+        for item in evidence
+    ]
+    evidence_block = "Evidence:\n" + json.dumps(records, ensure_ascii=False)
+    if version == "v1":
+        return (
+            "Answer using the supplied evidence and registered tools. "
+            "Never invent tool results. For a tool call, emit only one JSON object "
+            'with keys type="tool_call", name, and arguments. '
+            + evidence_block
+        )
+    if version != "route_v2":
+        raise ValueError(f"unsupported system prompt version: {version}")
+    return (
+        "Choose exactly one route: answer from evidence, call one registered tool, "
+        "combine tool data with evidence, ask for a missing required argument, or "
+        "refuse an unsafe request. Use tools for personal grades or schedules, a "
+        "calendar lookup for a supplied date, and empty-room availability. A term "
+        "alone is sufficient for query_grades; do not ask for a course. Ask for "
+        "clarification only when a required tool argument is absent. After a "
+        "tool-only request, answer only from its result and do not cite retrieved "
+        "evidence. Cite [doc_id] only when evidence contributes to the answer. "
+        "Never invent tool results. For a tool call, emit only one JSON object with "
+        'keys type="tool_call", name, and arguments. '
+        + evidence_block
+    )
+
+
 class ChatSEUAgent:
     """Retrieve evidence, validate model actions, and bound tool execution."""
 
@@ -43,33 +89,25 @@ class ChatSEUAgent:
         *,
         retrieval_k: int = 3,
         max_tool_calls: int = 2,
+        system_prompt_version: SystemPromptVersion = "v1",
     ) -> None:
         if retrieval_k < 0:
             raise ValueError("retrieval_k must be non-negative")
         if max_tool_calls < 1:
             raise ValueError("max_tool_calls must be positive")
+        if system_prompt_version not in ("v1", "route_v2"):
+            raise ValueError(
+                f"unsupported system prompt version: {system_prompt_version}"
+            )
         self._model = model
         self._registry = registry
         self._retriever = retriever
         self._retrieval_k = retrieval_k
         self._max_tool_calls = max_tool_calls
+        self._system_prompt_version = system_prompt_version
 
-    @staticmethod
-    def _system_message(evidence: list[Evidence]) -> str:
-        records = [
-            {
-                "doc_id": item.doc_id,
-                "source_url": item.source_url,
-                "text": item.text,
-            }
-            for item in evidence
-        ]
-        return (
-            "Answer using the supplied evidence and registered tools. "
-            "Never invent tool results. For a tool call, emit only one JSON object "
-            'with keys type="tool_call", name, and arguments. Evidence:\n'
-            + json.dumps(records, ensure_ascii=False)
-        )
+    def _system_message(self, evidence: list[Evidence]) -> str:
+        return build_system_message(evidence, version=self._system_prompt_version)
 
     def _generate(self, messages: list[dict[str, str]]) -> str:
         return self._model.generate(list(messages), self._registry.schemas())

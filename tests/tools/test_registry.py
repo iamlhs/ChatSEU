@@ -17,6 +17,7 @@ def test_empty_classroom_query_is_deterministic() -> None:
     )
 
     assert result.ok is True
+    assert result.provenance == "synthetic_mock"
     assert result.data[0]["room"] == "\u6559\u4e00-101"
 
 
@@ -35,6 +36,28 @@ def test_empty_classroom_results_do_not_mutate_source_fixtures() -> None:
     repeated_result = registry.execute("query_empty_classrooms", arguments)
 
     assert repeated_result.data[0]["period"] == [3, 4]
+
+
+def test_mock_tools_cover_generated_portfolio_slots() -> None:
+    registry = build_default_registry()
+
+    schedule = registry.execute("query_schedule", {"week": 17})
+    grades = registry.execute("query_grades", {"term": "2027-spring"})
+    classroom = registry.execute(
+        "query_empty_classrooms",
+        {"campus": "无锡", "date": "2026-10-22", "period": [2, 3]},
+    )
+
+    assert schedule.ok and schedule.data[0]["week"] == 17
+    assert grades.ok and grades.data[0]["term"] == "2027-spring"
+    assert classroom.ok and classroom.data == [
+        {
+            "campus": "无锡",
+            "date": "2026-10-22",
+            "period": [2, 3],
+            "room": "博雅楼A-201",
+        }
+    ]
 
 
 def test_invalid_tool_arguments_are_a_safe_validation_error() -> None:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from chatseu.agent.parser import ToolAction, parse_action
-from chatseu.agent.runtime import ChatSEUAgent
+from chatseu.agent.runtime import ChatSEUAgent, build_system_message
 from chatseu.retrieval.documents import DocumentChunk
 from chatseu.retrieval.index import LocalRetriever
 from chatseu.tools.registry import build_default_registry
@@ -36,6 +38,21 @@ def make_retriever() -> LocalRetriever:
     )
 
 
+def test_route_v2_system_prompt_makes_tool_and_citation_boundary_explicit() -> None:
+    evidence = make_retriever().search("registration", k=1)
+
+    prompt = build_system_message(evidence, version="route_v2")
+
+    assert "term alone is sufficient for query_grades" in prompt
+    assert "do not cite retrieved evidence" in prompt
+    assert "calendar:0" in prompt
+
+
+def test_unknown_system_prompt_version_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unsupported system prompt version"):
+        build_system_message([], version="future")  # type: ignore[arg-type]
+
+
 def test_parser_accepts_only_exact_tool_call_schema() -> None:
     """Ignoring extra keys would admit an action outside the tool contract."""
 
@@ -54,8 +71,10 @@ def test_agent_executes_one_tool_then_answers() -> None:
 
     model = SequenceModel(
         [
-            '{"type":"tool_call","name":"query_calendar",'
-            '"arguments":{"date":"2026-09-01"}}',
+            (
+                '{"type":"tool_call","name":"query_calendar",'
+                '"arguments":{"date":"2026-09-01"}}'
+            ),
             "Registration is on 2026-09-01.",
         ]
     )

@@ -78,7 +78,7 @@ class ToolRegistry:
                 message="Tool execution failed.",
             )
 
-        return ToolResult(ok=True, data=data)
+        return ToolResult(ok=True, data=data, provenance="synthetic_mock")
 
     def schemas(self) -> list[dict[str, Any]]:
         """Return OpenAI-compatible function schemas in registration order."""

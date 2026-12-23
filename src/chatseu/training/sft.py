@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import Field
@@ -34,6 +34,8 @@ class SFTTrainingConfig(StrictModel):
     lora_r: int = Field(gt=0)
     lora_alpha: int = Field(gt=0)
     lora_dropout: float = Field(ge=0, lt=1)
+    runtime_protocol_alignment: bool = False
+    system_prompt_version: Literal["v1", "route_v2"] = "v1"
 
 
 def load_sft_config(path: Path) -> SFTTrainingConfig:
@@ -56,15 +58,40 @@ def _coerce_input_ids(value: Any) -> list[int]:
 
 
 def format_sft_example(
-    example: SFTExample, tokenizer: Any, *, max_seq_length: int = 2048
+    example: SFTExample,
+    tokenizer: Any,
+    *,
+    max_seq_length: int = 2048,
+    runtime_protocol_alignment: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    system_prompt_version: Literal["v1", "route_v2"] = "v1",
 ) -> dict[str, list[int]]:
     """Tokenize a conversation and label only assistant message spans."""
 
     if max_seq_length <= 0:
         raise ValueError("max_seq_length must be positive")
     messages = [message.model_dump(mode="json") for message in example.messages]
+    template_kwargs: dict[str, Any] = {}
+    if runtime_protocol_alignment:
+        if tools is None:
+            raise ValueError("runtime protocol alignment requires tool schemas")
+        from chatseu.agent.runtime import build_system_message
+
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": build_system_message(
+                    example.evidence, version=system_prompt_version
+                ),
+            },
+        )
+        template_kwargs["tools"] = tools
     input_ids = tokenizer.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=False
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+        **template_kwargs,
     )
     input_ids = _coerce_input_ids(input_ids)
     labels = [-100] * len(input_ids)
@@ -73,13 +100,19 @@ def format_sft_example(
             continue
         before = (
             tokenizer.apply_chat_template(
-                messages[:index], tokenize=True, add_generation_prompt=False
+                messages[:index],
+                tokenize=True,
+                add_generation_prompt=False,
+                **template_kwargs,
             )
             if index
             else []
         )
         through = tokenizer.apply_chat_template(
-            messages[: index + 1], tokenize=True, add_generation_prompt=False
+            messages[: index + 1],
+            tokenize=True,
+            add_generation_prompt=False,
+            **template_kwargs,
         )
         before = _coerce_input_ids(before)
         through = _coerce_input_ids(through)
@@ -119,12 +152,25 @@ def build_lora_config(cfg: SFTTrainingConfig):
 
 
 def build_tokenized_rows(
-    examples: list[SFTExample], tokenizer: Any, *, max_seq_length: int
+    examples: list[SFTExample],
+    tokenizer: Any,
+    *,
+    max_seq_length: int,
+    runtime_protocol_alignment: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    system_prompt_version: Literal["v1", "route_v2"] = "v1",
 ) -> list[dict[str, list[int]]]:
     """Precompute labels to avoid chat templates without generation markers."""
 
     return [
-        format_sft_example(item, tokenizer, max_seq_length=max_seq_length)
+        format_sft_example(
+            item,
+            tokenizer,
+            max_seq_length=max_seq_length,
+            runtime_protocol_alignment=runtime_protocol_alignment,
+            tools=tools,
+            system_prompt_version=system_prompt_version,
+        )
         for item in examples
     ]
 
@@ -148,6 +194,8 @@ def run_sft(
         set_seed,
     )
     from trl import SFTConfig, SFTTrainer
+
+    from chatseu.tools.registry import build_default_registry
 
     set_python_seed(cfg.seed)
     set_seed(cfg.seed)
@@ -181,6 +229,9 @@ def run_sft(
     model = prepare_model_for_kbit_training(
         model, use_gradient_checkpointing=True
     )
+    tool_schemas = (
+        build_default_registry().schemas() if cfg.runtime_protocol_alignment else None
+    )
     training_args = SFTConfig(
         output_dir=str(destination),
         max_length=cfg.max_seq_length,
@@ -209,12 +260,22 @@ def run_sft(
         args=training_args,
         train_dataset=Dataset.from_list(
             build_tokenized_rows(
-                train_examples, tokenizer, max_seq_length=cfg.max_seq_length
+                train_examples,
+                tokenizer,
+                max_seq_length=cfg.max_seq_length,
+                runtime_protocol_alignment=cfg.runtime_protocol_alignment,
+                tools=tool_schemas,
+                system_prompt_version=cfg.system_prompt_version,
             )
         ),
         eval_dataset=Dataset.from_list(
             build_tokenized_rows(
-                validation_examples, tokenizer, max_seq_length=cfg.max_seq_length
+                validation_examples,
+                tokenizer,
+                max_seq_length=cfg.max_seq_length,
+                runtime_protocol_alignment=cfg.runtime_protocol_alignment,
+                tools=tool_schemas,
+                system_prompt_version=cfg.system_prompt_version,
             )
         ),
         processing_class=tokenizer,

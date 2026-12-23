@@ -13,9 +13,9 @@ ChatSEU-Align 2026 年 8 月 24 日实操复盘
 
 模型：Qwen/Qwen3-4B-Instruct-2507
 模型 revision：cdbee75f17c01a7cc42f958dc650907174af0554
-远程模型缓存：/mnt/local2/lhs/chatseu-align-cache
-远程训练环境：/mnt/local2/lhs/chatseu-align-env
-远程项目目录：/home/lhs/local/chatseu-align
+远程模型缓存：/mnt/local2/<user>/chatseu-align-cache
+远程训练环境：/mnt/local2/<user>/chatseu-align-env
+远程项目目录：/home/<user>/local/chatseu-align
 训练 GPU：通过 CUDA_VISIBLE_DEVICES=3 使用一张 RTX A6000。
 
 模型已经完整下载，不需要每次训练重新从 Hugging Face 下载。运行时设置 HF_HUB_OFFLINE=1，确保实验读取固定的本地缓存，避免网络波动和模型 revision 变化影响复现。
@@ -540,14 +540,14 @@ GRPO train_loss：与采样策略、优势和 KL 约束有关。
 附录：当天关键远程路径
 ======================
 
-项目：/home/lhs/local/chatseu-align
-训练环境：/mnt/local2/lhs/chatseu-align-env
-模型缓存：/mnt/local2/lhs/chatseu-align-cache
-SFT adapter：/home/lhs/local/chatseu-align/artifacts/smoke/sft
-DPO adapter：/home/lhs/local/chatseu-align/artifacts/smoke/dpo
-GRPO adapter：/home/lhs/local/chatseu-align/artifacts/smoke/grpo
-Base 报告：/home/lhs/local/chatseu-align/artifacts/final/base
-SFT 报告：/home/lhs/local/chatseu-align/artifacts/final/sft
-DPO 报告：/home/lhs/local/chatseu-align/artifacts/final/dpo
+项目：/home/<user>/local/chatseu-align
+训练环境：/mnt/local2/<user>/chatseu-align-env
+模型缓存：/mnt/local2/<user>/chatseu-align-cache
+SFT adapter：/home/<user>/local/chatseu-align/artifacts/smoke/sft
+DPO adapter：/home/<user>/local/chatseu-align/artifacts/smoke/dpo
+GRPO adapter：/home/<user>/local/chatseu-align/artifacts/smoke/grpo
+Base 报告：/home/<user>/local/chatseu-align/artifacts/final/base
+SFT 报告：/home/<user>/local/chatseu-align/artifacts/final/sft
+DPO 报告：/home/<user>/local/chatseu-align/artifacts/final/dpo
 
 文档结论边界：以上训练均为 2-step smoke；5-case 评测样本量过小。它们证明工程链路和分析方法，不证明微调已经提升 ChatSEU 的正式准确率。

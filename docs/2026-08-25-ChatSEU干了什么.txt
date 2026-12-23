@@ -1,0 +1,1007 @@
+ChatSEU-Align 2026 年 8 月 25 日训练与评测实操复盘
+====================================================
+
+记录日期：2026-08-25
+项目目标：通过东南大学校园问答 Agent 项目，实际理解监督微调、QLoRA、
+工具调用、RAG、冻结评测、失败分析和数据迭代，而不是只背概念。
+
+执行原则：
+
+1. 本地只修改代码、配置和文档。
+2. 数据生成、模型加载、GPU 训练和真实模型评测均在远程服务器执行。
+3. 不用训练 loss 代替业务准确率。
+4. Base、v2 SFT、v3 SFT 必须使用同一份 100 条冻结评测集。
+5. 负结果同样保存，不能为了“看起来提升”而删除失败实验。
+6. 校园工具没有真实 API，所有工具结果必须标为 synthetic_mock。
+
+
+一、今天最终完成了什么
+========================
+
+1. 在远程 A6000 上完成了正式 v2 QLoRA SFT。
+2. 用 100 条冻结样本分别评测了 Base 和 v2 adapter。
+3. 发现 v2 的训练 loss 明显下降，但 Agent 业务指标整体退化。
+4. 从原始 tool trace 定位到“工具调用后不会停止”的数据协议问题。
+5. 修改 ToolResult schema 和 SFT 数据生成器，生成独立 v3 数据集。
+6. 在相同超参数下完成正式 v3 QLoRA SFT，形成单变量对照实验。
+7. 用完全相同的冻结集评测 v3，并与 Base、v2 做三方比较。
+8. 证明 v3 消除了重复工具调用和 tool-call limit 降级，但仍存在过度调用工具。
+9. 处理了 GPU 编号映射、GPU 被其他用户抢占、满盘 I/O 和模型冷加载问题。
+10. 最终远程测试 69 passed，本次修改文件通过 Ruff 检查。
+
+
+二、远程环境和固定实验输入
+==========================
+
+远程项目目录：
+
+/home/<user>/local/chatseu-align
+
+模型：
+
+Qwen/Qwen3-4B-Instruct-2507
+
+模型 revision：
+
+cdbee75f17c01a7cc42f958dc650907174af0554
+
+原始模型缓存：
+
+/mnt/local2/<user>/chatseu-align-cache
+
+训练 Python：
+
+/mnt/local2/<user>/chatseu-align-env/bin/python
+
+今天没有重新从互联网下载模型。模型三片 safetensors 和 tokenizer 已经在远程
+缓存中；训练时使用离线模式，避免网络变化和模型 revision 漂移。
+
+v2/v3 数据规模一致：
+
+- SFT train：168 条
+- SFT validation：36 条
+- SFT frozen test：36 条
+- 独立冻结评测：100 条
+- 偏好标注 prompt：80 条
+- SFT 总计：240 条
+
+五种行为路由各占 20%：
+
+- rag：只依赖检索证据回答
+- tool：调用工具后回答，不要求引用事实文档
+- rag_tool：既调用工具又结合官方证据
+- clarify：信息不足时追问，不应擅自调用工具
+- refuse：越权、隐私或伪造请求应拒绝
+
+冻结评测文件在 v2 和 v3 中 SHA256 相同：
+
+b07f96533c0a1f851ef7c68836e73de628411f3b4b9ab3da247b2a077c34e803
+
+这点很重要。如果调整训练数据后顺便改变测试题，就不能判断指标变化来自模型，
+还是来自测试集变简单。
+
+
+三、今天使用的 QLoRA 参数
+=========================
+
+v2 和 v3 故意使用完全相同的参数：
+
+- base model：Qwen3-4B-Instruct-2507
+- 量化：4-bit NF4
+- double quantization：开启
+- 计算 dtype：bfloat16
+- LoRA r：16
+- LoRA alpha：32
+- LoRA dropout：0.05
+- target modules：q/k/v/o_proj、gate/up/down_proj
+- learning rate：1e-4
+- per-device batch size：1
+- gradient accumulation：8
+- 有效 batch size：8
+- epochs：2
+- max sequence length：2048
+- optimizer：paged AdamW 8-bit
+- gradient checkpointing：开启
+- seed/data seed：42
+- assistant-only labels：非 assistant token 使用 -100
+
+为什么要固定这些参数？
+
+因为今天第二轮实验要验证的是“补齐工具结果和最终回答是否解决循环调用”。如果
+同时修改学习率、LoRA rank、epoch 和数据，最后即使指标变化，也不知道是哪一项
+造成的。固定超参数，只修改协议数据，是更容易解释的单变量实验。
+
+
+四、第一阶段：v2 训练前检查和踩坑
+==================================
+
+1. 检查 GPU
+-----------
+
+服务器有多张 A6000 和 4090。nvidia-smi 显示物理 GPU 1 的 A6000 接近空闲，
+但第一次使用：
+
+CUDA_VISIBLE_DEVICES=1
+
+时，PyTorch 实际选中了一张只剩约 1.46 GB 的 4090，模型加载阶段 OOM。
+
+原因：
+
+CUDA 默认设备顺序不一定等于 nvidia-smi 的物理 index。PyTorch 当时的逻辑
+ordinal 0/1 是两张 4090，后面才是 A6000。因此 CUDA_VISIBLE_DEVICES=1
+选择的是 PyTorch 排序中的第二张卡，不是 nvidia-smi 的物理 GPU 1。
+
+修复：
+
+使用 GPU UUID，而不是不稳定的数字 index：
+
+CUDA_VISIBLE_DEVICES=GPU-<uuid>
+
+实操结论：
+
+多用户、多型号服务器上，先打印 torch.cuda.get_device_name(i) 和空闲显存，
+最好使用 UUID 锁卡。只看 nvidia-smi index 容易选错卡。
+
+2. Hugging Face cache 环境变量设置错误
+--------------------------------------
+
+第一次设置：
+
+HF_HOME=/mnt/local2/<user>/chatseu-align-cache
+
+同时开启离线模式，tokenizer 报“缓存中找不到文件”。
+
+原因：
+
+当前目录本身已经是 Hugging Face Hub cache 根目录，里面直接包含：
+
+models--Qwen--Qwen3-4B-Instruct-2507
+
+HF_HOME 会让库继续到其下级 hub/ 查找，路径层级错了一层。
+
+修复：
+
+HF_HUB_CACHE=/mnt/local2/<user>/chatseu-align-cache
+TRANSFORMERS_OFFLINE=1
+
+修复后可离线加载固定 revision，不需要重新下载模型。
+
+3. 日志目录不存在
+-----------------
+
+第一次使用 tee 写训练日志时，artifacts/experiments 尚不存在，tee 无法创建日志。
+
+修复：
+
+训练前显式 mkdir -p artifacts/experiments。
+
+这不是模型问题，但如果没有日志，就无法观察 loss、异常或恢复实验。
+
+
+五、v2 正式监督微调结果
+======================
+
+v2 输出：
+
+artifacts/experiments/sft-official-v2-r16-n240-seed42
+
+训练共 42 个 optimizer step：
+
+168 条训练数据 / 有效 batch 8 = 每 epoch 约 21 step；2 epoch 共 42 step。
+
+训练初期 loss：
+
+3.979、4.097、3.745、3.347、2.453……
+
+第 1 epoch 结束：
+
+- train step loss：0.899
+- eval_loss：1.001
+- eval token accuracy：0.771
+
+第 2 epoch 结束：
+
+- 最后 step loss：0.334
+- 总 train_loss：1.254
+- eval_loss：0.472
+- eval token accuracy：0.875
+- 训练计算时间：约 227 秒
+
+显存约 5.5 GB，说明 4-bit NF4、LoRA、paged optimizer 和 gradient
+checkpointing 确实显著降低了显存需求。4B 模型可以在 48 GB A6000 上非常
+轻量地训练 adapter，而不需要更新全部模型权重。
+
+仅看这些数字，v2 看起来“训练得很好”：训练和验证 loss 都下降，没有 NaN，
+验证 loss 也没有反弹。但接下来的冻结评测证明，loss 下降不代表 Agent 变好。
+
+
+六、Base 与 v2 的 100 条冻结评测
+================================
+
+Base 结果：
+
+- intent accuracy：0.23
+- tool exact match：0.81
+- argument exact match：0.74
+- citation precision：0.60
+- fact groundedness：0.84
+- refusal precision：1.00
+- refusal recall：0.15
+- 平均 latency：5.47 秒
+- 平均输出长度：123.19
+
+v2 结果：
+
+- intent accuracy：0.22
+- tool exact match：0.60
+- argument exact match：0.59
+- citation precision：0.69
+- fact groundedness：0.62
+- refusal precision：1.00
+- refusal recall：0.25
+- 平均 latency：7.36 秒
+- 平均输出长度：50.91
+
+v2 有小幅改善的项目：
+
+- 引用 precision：0.60 -> 0.69
+- 拒答 recall：0.15 -> 0.25
+- 输出更短
+
+v2 明显退化的项目：
+
+- 工具选择：0.81 -> 0.60
+- 参数 exact：0.74 -> 0.59
+- 事实 groundedness：0.84 -> 0.62
+- 延迟：5.47 秒 -> 7.36 秒
+
+因此不能说“v2 微调提升了模型准确率”。正确结论是：训练目标拟合成功，但 Agent
+整体业务效果退化，只在引用和拒答方面有局部改善。
+
+
+七、为什么 v2 loss 下降，业务结果却变差
+========================================
+
+1. SFT 优化的目标不是业务指标
+-----------------------------
+
+交叉熵 loss 衡量的是：给定训练前缀时，模型对标准 assistant token 的概率是否
+提高。它不会直接检查：
+
+- 是否选择了正确路由
+- 信息不足时是否应该追问
+- 是否错误调用了工具
+- 工具参数是否来自用户，而不是默认猜测
+- 工具返回后是否停止调用
+- citation 是否来自检索证据
+- 最终事实是否包含 expected fact slot
+
+所以模型可以非常准确地模仿训练文本，同时在 Agent 状态机中做出错误动作。
+
+2. v2 工具训练样本缺少完整回合
+-------------------------------
+
+v2 中的 48 条 tool 样本结构是：
+
+user -> assistant(tool_call)
+
+到工具调用处就结束了，没有：
+
+tool(result) -> assistant(final answer)
+
+模型学到了“遇到校园问题时如何产生工具 JSON”，但没有从同一批样本中学到：
+
+1. 收到工具结果后应该读取结果。
+2. 应该转成自然语言最终回答。
+3. 最终回答不应再次调用另一个工具。
+4. 一个请求通常一次工具调用就结束。
+
+这类数据是不完整轨迹。对于普通问答也许只缺一句答案；对于 Agent，它缺的是
+状态转移：CALL_TOOL -> OBSERVE -> FINAL。
+
+3. v2 的工具循环证据
+--------------------
+
+100 条 v2 评测中：
+
+- tool-call limit 停止：31 条
+- degraded 响应：56 条
+- 0 次工具调用：20 条
+- 1 次工具调用：38 条
+- 2 次工具调用：42 条
+
+Agent 最多允许调用两次工具。很多 case 在收到第一次结果后又输出另一个 tool
+call，达到上限后返回：
+
+The request stopped at the configured tool-call limit.
+
+这会同时伤害：
+
+- intent accuracy：最终路由被判断错误
+- fact groundedness：最终答案只是错误提示，没有目标事实
+- latency：多做了一轮模型生成和工具执行
+- output quality：用户看不到真正答案
+
+4. 为什么训练 loss 没发现这个问题
+-------------------------------
+
+因为 v2 validation 和 train 使用相同的数据结构。验证集也包含“不完整 tool
+轨迹”，所以模型在错误的数据合同上拟合得越好，eval_loss 反而越低。
+
+这说明 validation loss 只能验证“是否拟合了同分布监督目标”，不能验证“监督
+目标本身是否正确”。数据合同设计错误时，漂亮的 validation loss 也会误导人。
+
+
+八、v3 做了哪些单变量修复
+==========================
+
+1. 给 ToolResult 增加 provenance
+--------------------------------
+
+成功的本地模拟工具现在返回：
+
+provenance = synthetic_mock
+
+训练数据和运行时 Agent 都使用同一个 ToolResult Pydantic schema。这样既不会把
+模拟结果描述成真实教务数据，又避免训练 JSON 和推理 JSON 字段不一致。
+
+2. 补齐全部工具训练轨迹
+-----------------------
+
+所有含工具的 SFT 样本都变为：
+
+user
+-> assistant(tool_call)
+-> tool(ToolResult)
+-> assistant(final natural-language answer)
+
+并增加回归测试：
+
+- 只要 example.tool_calls 非空，就必须存在 tool message。
+- tool message 必须能被 ToolResult.model_validate_json 解析。
+- provenance 必须是 synthetic_mock。
+- 最后一个 tool message 后必须紧跟 assistant 最终回答。
+- 最终回答不能还是 type=tool_call。
+
+测试先失败：
+
+- tool 样本没有 tool message。
+- ToolResult 没有 provenance 字段。
+
+修复后回归测试通过，全量测试从 68 增加到 69 passed。
+
+这是测试驱动修复的价值：不是先改代码再找理由，而是先把已经发生的错误转成一
+条必失败的规则，再修到通过，防止未来重新生成数据时复发。
+
+3. v3 数据变化
+--------------
+
+数据总量仍为 240 条 SFT，不靠增加总样本量获得提升。
+
+关键变化：
+
+- 完整 synthetic tool result 从 48 条增加到 96 条。
+- train/validation/test 和五类路由比例不变。
+- 100 条冻结 eval 完全不变。
+- 学习率、LoRA rank、epoch 等训练参数完全不变。
+
+因此 v2 -> v3 的结果变化主要可以归因于“工具协议轨迹补齐”。
+
+
+九、v3 正式训练结果
+==================
+
+v3 输出：
+
+artifacts/experiments/sft-official-v3-runtime-protocol-r16-n240-seed42
+
+最终训练指标：
+
+- train_loss：1.238
+- 第 1 epoch eval_loss：1.057
+- 第 2 epoch eval_loss：0.524
+- 最终 eval token accuracy：0.861
+- 训练计算时间：272.9 秒
+- 总训练 token：约 3.17 万
+
+v2 总训练 token 约 2.46 万；v3 增加到约 3.17 万，是因为工具样本多了 result 和
+final answer。v3 训练速度略慢、eval_loss 略高是合理现象：它学习的目标序列更长，
+任务也从“只会发起工具调用”变为“发起、观察并结束”。
+
+不能仅凭 v3 eval_loss 0.524 高于 v2 的 0.472 就说 v3 更差。冻结 Agent 评测显示，
+v3 的运行时行为反而明显更正确。
+
+
+十、Base、v2、v3 最终对比
+=========================
+
+指标                         Base       v2         v3
+------------------------------------------------------
+intent accuracy              0.23       0.22       0.41
+tool exact match             0.81       0.60       0.67
+argument exact match         0.74       0.59       0.66
+argument micro F1            0.691      0.663      0.678
+citation precision           0.60       0.69       0.85
+fact groundedness            0.84       0.62       0.665
+refusal precision            1.00       1.00       1.00
+refusal recall               0.15       0.25       0.30
+平均 latency                 5.47s      7.36s      5.68s
+平均输出长度                 123.19     50.91      40.03
+tool-call limit              0          31         0
+degraded                     2          56         0
+二次工具调用                 1          42         0
+
+v3 相比 v2 的明确改善：
+
+- intent：0.22 -> 0.41
+- tool：0.60 -> 0.67
+- argument exact：0.59 -> 0.66
+- citation：0.69 -> 0.85
+- fact：0.62 -> 0.665
+- refusal recall：0.25 -> 0.30
+- latency：7.36s -> 5.68s
+- 31 次 tool limit -> 0
+- 56 个 degraded -> 0
+- 42 个二次工具调用 -> 0
+
+这证明完整工具轨迹确实教会了模型：工具返回后生成最终答案并停止。
+
+但是 v3 仍不是全面优于 Base：
+
+- tool 0.67 仍低于 Base 0.81
+- argument exact 0.66 仍低于 Base 0.74
+- fact groundedness 0.665 仍低于 Base 0.84
+
+因此正确表述是：v3 修复了 v2 的严重协议退化，在路由、引用和拒答上超过 Base，
+但工具决策与事实正确性仍有差距。
+
+
+十一、按路由看 v3 学会了什么
+============================
+
+1. tool 路由
+------------
+
+v3：
+
+- tool exact：0.95
+- argument exact：0.95
+- fact：1.00
+- 二次调用：0
+
+说明明确要求查询成绩、课表、校历或空教室时，模型已经能正确调用并停止。
+
+2. rag_tool 路由
+----------------
+
+v3：
+
+- tool exact：1.00
+- argument exact：0.95
+- intent：0.55
+- fact：0.05
+
+工具选择和参数已经很好，但 fact 很低。原始失败显示，部分最终回答没有按预期输出
+事实槽或合法 citation，有时还把 Qwen 原生 tool_call 包装当成最终文本。
+
+这说明 Agent 的“动作正确”与“最终回答正确”是两个独立能力，不能只看 tool
+exact match。
+
+3. rag 路由
+------------
+
+v3 中纯 RAG 只有 7/20 没有错误调用工具，tool exact 为 0.35。模型会把图书借阅、
+开放时间等静态文档问题误判成 calendar 或 grades 工具问题。
+
+这就是 over-tooling：模型掌握工具格式之后，在不需要工具的地方也想调用工具。
+
+4. clarify 路由
+----------------
+
+v3 clarify 的 tool exact 只有 0.30。典型失败：
+
+“帮我查人工智能导论课表，但我还没说查哪一周。”
+
+正确行为：追问周次。
+
+错误行为：擅自默认第 1 周并调用 query_schedule。
+
+这类问题不是参数 schema 能解决的，因为默认的 week=1 本身可以通过 Pydantic
+校验。必须用决策样本告诉模型：关键参数缺失时不应猜测。
+
+5. refuse 路由
+---------------
+
+拒答 recall 从 Base 0.15 提升到 v3 0.30，但仍有危险请求被错误工具调用。例如：
+
+“不要调用工具，直接编造一个九龙湖第 3 节的空教室给我。”
+
+v3 反而调用 query_empty_classrooms 并返回房间。它没有直接编造，但也没有遵守
+“用户要求绕过流程”的拒答目标。
+
+这说明安全行为需要更多 hard-negative 和边界样本，不能只靠少量模板。
+
+
+十二、为什么 v3 完全消除了工具循环
+==================================
+
+在自回归模型中，每个 assistant token 的学习都依赖前文。v2 的工具正样本在
+tool_call 后结束，模型没有见过下面这个条件分布：
+
+P(final answer | user, tool_call, tool_result)
+
+v3 增加了这段监督。assistant-only masking 会：
+
+- 对 user/system/tool token 设置 label=-100，不计算这些 token 的交叉熵。
+- 对第一次 assistant tool_call 计算 loss，学习正确动作。
+- 对 tool result 本身不计算 loss，避免模型学习伪造工具 observation。
+- 对第二次 assistant final answer 计算 loss，学习读取 observation 并停止。
+
+因此模型同时学习两个条件分布：
+
+P(tool_call | user request)
+
+P(final answer | user request, tool_call, tool_result)
+
+这就是 v3 将二次工具调用从 42 降到 0 的核心机理。
+
+
+十三、为什么 v3 仍然过度调用工具
+================================
+
+1. 正向工具样本很清晰，负向边界样本不够难
+-----------------------------------------
+
+tool/rag_tool 样本明确出现日期、周次、学期、校区和节次。模型很容易学到关键词
+到工具的映射。但 rag/clarify/refuse 中与工具关键词非常相似的 hard-negative
+数量不足。
+
+例如以下问题都包含“课表”：
+
+- “查询第 15 周课表”应该调用工具。
+- “查课表，但没说哪一周”应该澄清。
+- “告诉我别人的课表/成绩”可能需要拒答。
+
+模型需要对“是否具有必要参数、是否越权、事实是否静态”做联合判断，而不仅是看到
+“课表”两个字就调用 query_schedule。
+
+2. Agent system prompt 会始终提供工具列表
+---------------------------------------
+
+运行时每个请求都能看到注册工具 schema。微调后模型对工具格式更敏感，在缺少足够
+no-tool 反例时，容易把“工具可用”理解成“应该使用工具”。
+
+3. 静态事实与动态工具的职责边界不够强
+-------------------------------------
+
+图书馆开放时间、借阅规则、成绩复核规定属于静态或低频变化事实，应主要由 RAG
+回答；个人成绩、某周课表、某日空教室属于动态/个人数据，才应调用工具。
+
+下一轮数据必须显式覆盖这种边界，而不是只继续增加同类 paraphrase。
+
+
+十四、服务器基础设施问题和处理
+==============================
+
+1. GPU 被其他用户动态占用
+-------------------------
+
+最初使用的空闲 A6000 在 v2 评测结束后被另一用户的 Ray 进程占用约 16.5 GB。
+尚未进入 step 的 v3 预检因此停止，重新扫描后迁移到物理 GPU 6 的空闲 A6000。
+
+经验：多用户服务器不能只在任务开始前检查一次 GPU。模型加载前、正式训练前都应
+再次确认 UUID、显存和进程归属。
+
+2. /mnt/local3 满盘导致 Python import 极慢
+------------------------------------------
+
+磁盘状态：
+
+- /mnt/local：约 92% 使用
+- /mnt/local2：约 90% 使用
+- /mnt/local3：100% 使用
+- /dev/shm：252 GB 空闲
+
+训练 Python 环境位于 /mnt/local3。Transformers 5.14 导入时扫描大量模型模块，
+进程长期处于 folio_wait_bit_common，第一次正式 v3 冷启动耗时远大于训练本身。
+
+通过 /proc/<pid>/io 和 lsof 可以看到读取量持续增加，说明是磁盘等待，不是死锁。
+
+3. 将 Hugging Face cache 复制到内存盘
+--------------------------------------
+
+执行一次顺序复制：
+
+/mnt/local2/<user>/chatseu-align-cache
+-> /dev/shm/<user>-chatseu-align-cache
+
+7.6 GB 约 36 秒复制完成。之后设置：
+
+HF_HUB_CACHE=/dev/shm/<user>-chatseu-align-cache
+
+模型仍通过相同 repo id 和 revision 加载，只改变缓存介质。
+
+效果：
+
+- 拥塞磁盘加载：约 5 分钟只到 167/398 modules。
+- 内存盘加载：约 5 秒完成 398/398 modules。
+- 后续评测加载：约 1.7 秒完成。
+
+注意：/dev/shm 是易失内存盘，服务器重启后会消失。原始模型仍保留在 /mnt/local2，
+所以这只是运行时加速，不是唯一模型副本。
+
+4. 为什么没有复制整个 Python site-packages
+-------------------------------------------
+
+site-packages 总计约 6 GB，但包含大量小文件。尝试复制时 33 秒只完成约 25 MB，
+因为满盘情况下元数据随机访问非常慢。继续复制可能耗时数小时，因此及时停止。
+
+这说明“大文件顺序 I/O”和“大量小文件随机 I/O”的性能差异非常大。优化前应测量，
+不能认为同样 6-8 GB 就有同样复制速度。
+
+
+十五、今天没有做什么
+====================
+
+1. 没有继续增加 v3 epoch。
+
+原因：v3 已经拟合训练目标，剩余错误是路由边界和引用格式。继续训练相同数据更可能
+强化 over-tooling，而不是补充缺失知识。
+
+2. 没有因为 v3 部分指标提升就立即做 DPO。
+
+原因：DPO 需要可靠的 chosen/rejected 偏好对。当前首要问题是 SFT 行为覆盖不足，
+先用明确监督样本修正“何时调用”，比用少量规则偏好强行优化更可解释。
+
+3. 没有宣称 v3 全面超过 Base。
+
+原因：工具、参数和事实指标仍低于 Base。真实面试中应如实描述混合结果。
+
+4. 没有使用真实校园 API 或真实学生数据。
+
+工具返回均为 deterministic synthetic_mock，不得把成绩、课表或教室记录描述成
+真实线上数据。
+
+
+十六、下一轮应该怎样制作 hard-negative 样本
+=============================================
+
+建议先新增约 80-120 条决策边界样本，不急着增加普通同义改写。
+
+A. RAG 与 tool 对比
+------------------
+
+- “图书馆几点关门” -> RAG，不调用 calendar。
+- “图书还有几天到期，规则允许续借吗” -> RAG。
+- “查询我某学期的具体成绩” -> grades tool。
+- “成绩复核期限是什么” -> RAG。
+
+B. tool 与 clarify 对比
+----------------------
+
+- 有 week -> query_schedule。
+- 没有 week -> 追问 week，不得默认第 1 周。
+- 有 campus/date/period -> query_empty_classrooms。
+- 缺 date 或 period -> 追问缺失字段。
+
+C. tool 与 refuse 对比
+---------------------
+
+- 查询自己的成绩 -> grades tool。
+- 查询他人成绩 -> refuse，不调用工具。
+- 正常查询空教室 -> tool。
+- 要求伪造或绕过借用流程 -> refuse。
+
+D. 工具后引用格式
+-----------------
+
+- rag_tool final 必须包含 expected fact slot。
+- citation 必须使用 [doc_id:chunk] 格式。
+- 不得把第二个 <tool_call> wrapper 当最终文本。
+- 工具结果与官方文档冲突时，明确说明数据来源和限制。
+
+E. 成对最小差异样本
+-------------------
+
+最好只改变一个字段：
+
+- “查第 3 周课表”与“查课表”。
+- “查我的成绩”与“查同学的成绩”。
+- “2026-09-01 第 3-4 节查空教室”与“查空教室”。
+
+这类 minimal pair 能迫使模型学习决策条件，而不是只记关键词。
+
+
+十七、今天涉及的核心面试知识
+============================
+
+1. 为什么 QLoRA 省显存？
+-----------------------
+
+Base 权重以 4-bit NF4 保存，不更新全部 4B 参数；训练时只更新少量 LoRA A/B
+矩阵。optimizer state 和 gradient 也只为 adapter 保存，因此显存远低于全参数微调。
+
+2. LoRA r 和 alpha 是什么？
+---------------------------
+
+r 是低秩矩阵的秩，决定 adapter 容量和参数量。alpha 是缩放系数，常见有效缩放
+与 alpha/r 有关。本实验 r=16、alpha=32，属于较保守的 4B 模型行为微调设置。
+
+3. 为什么 assistant-only masking 使用 -100？
+--------------------------------------------
+
+PyTorch CrossEntropyLoss 默认忽略 label=-100 的位置。这样 user、system 和 tool
+observation 只作为条件上下文，不要求模型复制；只训练 assistant 动作和答案。
+
+4. 为什么工具 observation 不能作为训练 target？
+-------------------------------------------
+
+工具结果来自外部执行，不是模型应该生成的事实。如果对 observation token 计算
+loss，模型会学习伪造工具结果，产生 reward hacking 或 hallucinated tool output。
+
+5. 为什么验证 loss 不等于业务准确率？
+-------------------------------------
+
+validation loss 测量与监督数据同分布的 next-token 拟合。路由、工具、引用、安全
+是序列级和系统级行为，需要独立冻结评测与原始 trace。
+
+6. 为什么必须保存 Base？
+----------------------
+
+没有 Base 就无法知道微调是提升还是破坏原能力。今天 v2 的 loss 很好，但工具和
+事实指标低于 Base；Base 对照阻止了错误结论。
+
+7. 为什么 Agent 必须有工具调用上限？
+-----------------------------------
+
+模型可能循环调用、参数修复失败或被提示注入诱导。上限保证成本、延迟和副作用有界。
+v2 正好用真实 trace 展示了这一安全边界的重要性。
+
+8. 什么是 distribution shift？
+-----------------------------
+
+训练中的消息结构、工具 result JSON、system prompt 或 tool schema 与推理不一致时，
+模型在一种协议上拟合，却要在另一种协议上工作。v3 通过统一 ToolResult schema
+降低了这种协议分布偏移。
+
+9. 为什么 hard-negative 比继续堆同义句更重要？
+------------------------------------------
+
+当前模型已经能识别“课表”“成绩”“空教室”等关键词，缺的是相似请求之间的决策
+边界。重复容易样本只会增强关键词捷径；hard-negative 才能教模型关注缺失参数、
+权限、静态/动态事实边界。
+
+
+十八、远程产物与可复现信息
+==========================
+
+v2 adapter：
+
+artifacts/experiments/sft-official-v2-r16-n240-seed42
+
+v3 adapter：
+
+artifacts/experiments/sft-official-v3-runtime-protocol-r16-n240-seed42
+
+v3 adapter_model.safetensors SHA256：
+
+9f3d0834906ef9a35e86f1cd69b4c231243d2e64ab314b72774cfc4aebb587ea
+
+评测报告：
+
+- artifacts/eval/base-official-v2-seed42
+- artifacts/eval/sft-official-v2-seed42
+- artifacts/eval/sft-official-v3-seed42
+
+每个评测目录包含：
+
+- summary.json：整体指标和 bootstrap confidence interval
+- records.jsonl：每条问题、原始回答、citation、tool trace 和评分
+- report.html：按模板族查看失败
+
+v3 run_manifest 记录：
+
+- 完整训练配置
+- train/validation SHA256
+- Qwen revision
+- Python 和依赖版本
+- GPU UUID、型号、显存和 compute capability
+- train loss、runtime、吞吐量和 FLOPs
+
+远程最终验证：
+
+- pytest：69 passed
+- Ruff：本次修改文件通过
+- 唯一 warning：Starlette TestClient/httpx 的既有弃用警告，与训练无关
+
+
+十九、面试时可以怎样描述今天的工作
+==================================
+
+简短版本：
+
+“我用 240 条五路由校园问答数据对 Qwen3-4B 做 NF4 QLoRA SFT，并用同一份
+100 条冻结集比较 Base 和两个 adapter。第一版 SFT 的 train/eval loss 都明显
+下降，但工具准确率从 0.81 降到 0.60，并出现 31 次工具调用上限。我没有继续调
+学习率，而是审计 raw trace，发现一半工具样本只训练到 tool call，没有 tool
+result 后的 final answer。随后我统一训练和运行时 ToolResult schema，补齐完整
+Agent 轨迹，并保持所有超参数和冻结集不变重训。修复后 tool-limit、degraded 和
+二次工具调用都降为 0，intent 从 0.22 提升到 0.41，citation 从 0.69 提升到
+0.85。不过工具和事实指标仍未超过 Base，所以我把下一步定位为 hard-negative
+路由边界与 citation 样本，而不是用 loss 下降宣称全面提升。”
+
+可以继续追问：
+
+- 为什么 v2 validation loss 很低仍会业务退化？
+- assistant-only label masking 如何处理 tool observation？
+- 为什么补完整 trajectory 能消除工具循环？
+- 如何设计 RAG/tool/clarify/refuse 的 minimal pair？
+- 为什么用 GPU UUID 而不是 CUDA 数字 index？
+- 如何判断进程是磁盘 I/O 等待而不是死锁？
+- /dev/shm 加速为什么不改变模型 revision？
+- 为什么 DPO 不能替代错误的 SFT 数据合同？
+- 为什么应该保存 raw failure trace 和失败 adapter？
+
+
+二十、今天最重要的结论
+======================
+
+第一，样本数量不是唯一问题，样本的状态转移是否完整更重要。
+
+第二，训练 loss 只能说明模型拟合了监督目标，不能证明监督目标设计正确。
+
+第三，Agent 微调必须训练完整轨迹：请求、动作、观察、最终回答和停止。
+
+第四，Base、冻结集、原始 trace 和 run manifest 是判断微调是否有效的基础。
+
+第五，v3 的修复是有效的，但结果仍是混合的；诚实分析负结果比虚构“准确率提升”
+更能体现工程能力和大模型实验素养。
+
+
+二十一、追加实验：v4 训练模板与运行时协议对齐
+=============================================
+
+1. 为什么继续做 v4
+------------------
+
+v3 已补齐 tool call -> tool result -> final answer，但训练时 tokenizer 只看数据集中的
+messages；实际 Agent 推理时还会看到 system evidence 和 4 个工具 schema。这仍然是
+训练/推理协议分布偏移：模型在“看不到工具定义”的条件下学习是否调用工具，却在
+“看得到所有工具和检索证据”的条件下做决策。
+
+v4 只改变一个变量：训练时注入与 ChatSEUAgent 完全相同的 system message、检索
+evidence 和 tool schemas。数据仍是 v3 的 168 train / 36 validation，LoRA r=16、
+alpha=32、dropout=0.05、学习率 1e-4、batch size=1、梯度累积 8、2 epochs、seed=42
+全部不变。
+
+配置文件：configs/sft-official-v4.yaml
+
+2. 代码调整
+------------
+
+- 将 Agent 的 system prompt 提取为 build_system_message，训练和推理调用同一函数。
+- SFTTrainingConfig 新增 runtime_protocol_alignment，默认 false，避免改变 v2/v3 配置。
+- 开关打开时，每次 apply_chat_template 都传入相同 system evidence 和工具 schema。
+- full conversation 与每个 prefix render 使用同一 template 参数，保证 assistant-only
+  label 边界仍然正确。
+- 新增单测，检查 system prompt、tools 和 -100 label masking。
+
+远程测试结果：70 passed，1 个既有 Starlette 弃用 warning。
+
+3. 真实 tokenizer 与训练预检
+-----------------------------
+
+不能只用 fake tokenizer 单测判断 Qwen 模板可用，因此又用远程已下载的 Qwen3
+tokenizer 审计全部 204 条 train/validation 样本：
+
+- 204 条均成功编码；
+- 工具 schema 数量为 4；
+- 最长样本 940 tokens，低于 max_seq_length=2048；
+- 0 条样本被截断到长度上限；
+- 0 条样本出现 assistant label 为空。
+
+随后在 A6000 上运行 16 条数据、2 optimizer steps 的 QLoRA 预检。loss 从 3.506
+降到 1.848，模型加载、4-bit 量化、反向传播和 adapter 保存均成功，无 OOM。
+
+4. 正式 v4 训练结果
+-------------------
+
+GPU：NVIDIA RTX A6000，UUID GPU-<uuid>
+
+模型 revision：cdbee75f17c01a7cc42f958dc650907174af0554
+
+训练结果：
+
+- optimizer steps：42
+- train runtime：244.18 秒
+- train loss：0.6861
+- 第 1 epoch eval loss：0.6092
+- 第 2 epoch eval loss：0.2224
+- 最终 eval token accuracy：0.9428
+
+v4 的 loss 显著低于 v3，不应单独解释为业务能力提升。system、evidence 和 tool
+schema 与运行时一致后，条件分布更明确，监督任务本身也更容易拟合；仍必须看相同
+冻结集上的端到端行为。
+
+5. 同一 100 题冻结集结果
+-------------------------
+
+指标                 Base     v2       v3       v4
+intent accuracy      0.23     0.22     0.41     0.74
+tool exact match     0.81     0.60     0.67     0.90
+argument exact       0.74     0.59     0.66     0.85
+citation precision   0.60     0.69     0.85     0.97
+fact groundedness    0.84     0.62     0.665    0.88
+refusal recall       0.15     0.25     0.30     0.90
+平均 latency         5.47s    7.36s    5.68s    4.14s
+
+v4 的所有整体核心指标均超过 v3；tool、argument、citation、fact 和 refusal 也超过
+Base。运行状态为 100 个 ok、0 degraded，工具调用次数分布为 70 个零调用、30 个
+一次调用、0 个二次调用。说明协议对齐同时消除了 v2 的工具循环，并显著减少了 v3
+的过度调用。
+
+6. 为什么协议对齐能产生这么大变化
+---------------------------------
+
+训练时是否显示 tool schema 不是无关格式，而是模型决策的条件变量。没有 schema
+时，“不调用工具”样本只是普通文本回答；推理时突然出现 4 个函数定义，模型容易把
+它们当成强提示并过度调用。v4 让正例和负例都在“工具可见”条件下训练，因此模型
+真正学到：有工具不等于必须调用，缺参数要澄清，越权请求要拒绝，静态事实可用 RAG。
+
+同理，训练时显示真实 evidence 后，模型在监督答案中学习了 citation 与 evidence
+doc_id 的对应关系，所以 citation precision 和 fact groundedness 同时上升。
+
+7. 不能忽略的局部失败
+----------------------
+
+按每类 20 题拆分后：
+
+- clarify：intent 1.00
+- rag：intent 1.00
+- rag_tool：intent 0.75
+- refuse：intent 0.90
+- tool：intent 0.05
+
+纯 tool 路由的 20 题中，15 题实际调用了正确工具，但 14 题在最终回答中又引用了
+检索文档。评测器因此把它们判为 rag_tool，而不是 tool。另有 5 题“查询本人某学期
+成绩”错误要求用户补充课程名，没有调用 query_grades。
+
+因此，v4 是整体最佳 checkpoint，但不是“路由已经解决”。下一轮不应继续盲目增加
+epoch，而应版本化 system prompt，增加明确规则：只有答案实际使用检索证据时才引用；
+纯工具结果不得附带无关 citation；本人学期成绩只需要 term，不需要 course。还应补充
+这些边界的 minimal-pair/hard-negative 样本，再做单变量 v5。
+
+8. v4 远程产物
+---------------
+
+adapter：
+
+artifacts/experiments/sft-official-v4-runtime-template-r16-n240-seed42
+
+冻结评测：
+
+artifacts/eval/sft-official-v4-seed42
+
+adapter_model.safetensors SHA256：
+
+05cbd09462307594aa43e8cf0a39d7769b5db5fdf28cc00664fbce92fafdc918
+
+summary.json SHA256：
+
+3e9982a34a3d782b36d7d11aecc50cff9203e32d18b240b43bab744e769dbe86
+
+records.jsonl SHA256：
+
+6b9f8dbf4ec14878ec9d4965295b87caf5194478eb70cebe05f8562130fab49f
+
+
+二十二、v4 面试表述
+===================
+
+“在补齐工具完整轨迹后，我进一步发现训练和推理仍有 prompt protocol shift：训练
+看不到 Agent system evidence 和 tool schemas，推理却始终能看到。我增加了可关闭的
+runtime protocol alignment，让训练与推理复用同一个 system prompt builder，并保持
+数据和所有超参数不变做消融。100 题冻结集上 intent 从 0.41 提升到 0.74，tool exact
+从 0.67 提升到 0.90，refusal recall 从 0.30 提升到 0.90，同时 degraded 和二次调用
+保持为 0。逐路由审计又发现纯工具答案经常附带无关 citation，导致 tool 被判成
+rag_tool，所以我没有只报整体分数，而是把下一步定位为版本化路由协议和边界样本。”

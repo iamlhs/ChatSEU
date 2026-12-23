@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from chatseu.agent.runtime import AgentResponse, ToolTrace
+from chatseu.evaluation.evaluator import EvaluationRecord, rescore_records
 from chatseu.evaluation.metrics import argument_f1, citation_precision, score_case
 from chatseu.schemas import EvalCase, Evidence
 from chatseu.tools.models import ToolResult
@@ -21,6 +24,16 @@ def test_argument_f1_penalizes_extra_fields() -> None:
     assert score.recall == 1.0
     assert score.f1 == 2 / 3
     assert score.exact_match is False
+
+
+def test_argument_f1_normalizes_optional_campus_suffix() -> None:
+    score = argument_f1(
+        {"campus": "无锡", "period": [1, 2]},
+        {"campus": "无锡校区", "period": [1, 2]},
+    )
+
+    assert score.exact_match is True
+    assert score.f1 == 1.0
 
 
 def test_citation_precision_rejects_invented_id() -> None:
@@ -115,3 +128,34 @@ def test_missing_expected_tool_is_scored_as_failure() -> None:
 
     assert score.tool_exact_match == 0.0
     assert score.argument_f1.f1 == 0.0
+
+
+def test_rescore_reuses_response_but_rejects_changed_query() -> None:
+    old_case = EvalCase(
+        id="eval-rescore",
+        template_family="rag_eval_v1",
+        query="When does B502 close?",
+        expected_route="rag",
+        expected_fact_slots={"closing_time": "22:00"},
+        should_refuse=False,
+    )
+    response = AgentResponse(answer="It closes at 17:00.", status="ok")
+    record = EvaluationRecord(
+        case=old_case,
+        response=response,
+        score=score_case(old_case, response, latency_ms=12.5),
+    )
+    corrected = old_case.model_copy(
+        update={"expected_fact_slots": {"closing_time": "17:00"}}
+    )
+
+    report = rescore_records(
+        [corrected], [record], checkpoint="rescored", seed=42
+    )
+
+    assert report.records[0].response == response
+    assert report.records[0].score.fact_groundedness == 1.0
+    assert report.records[0].score.latency_ms == 12.5
+    changed_query = corrected.model_copy(update={"query": "different"})
+    with pytest.raises(ValueError, match="query changed"):
+        rescore_records([changed_query], [record], checkpoint="bad")

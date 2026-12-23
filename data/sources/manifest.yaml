@@ -1,16 +1,31 @@
-# Illustrative snapshot only: these entries are not verified Southeast
-# University pages. Replace the example URLs with verified public SEU URLs
-# before using retrieval results as factual citations.
 sources:
-  - key: library
-    url: https://example.edu/library
-    retrieved_at: '2026-08-23'
-    path: sample_library.md
-    verified: false
-    status: illustrative_snapshot
-  - key: calendar
-    url: https://example.edu/calendar
-    retrieved_at: '2026-08-23'
-    path: sample_calendar.md
-    verified: false
-    status: illustrative_snapshot
+  - key: library-hours
+    url: https://lib.seu.edu.cn/list.php?fid=220
+    retrieved_at: '2026-08-24'
+    path: official_library_hours.md
+    verified: true
+    status: official_snapshot
+  - key: library-borrowing
+    url: https://lib.seu.edu.cn/list.php?fid=625
+    retrieved_at: '2026-08-24'
+    path: official_library_borrowing.md
+    verified: true
+    status: official_snapshot
+  - key: academic-calendar
+    url: https://jwc.seu.edu.cn/xl/main.psp
+    retrieved_at: '2026-08-24'
+    path: official_academic_calendar.md
+    verified: true
+    status: official_snapshot
+  - key: grade-review
+    url: https://jwc.seu.edu.cn/_upload/article/files/e2/b3/3e6a134c4b139727811b35704f33/6c1325a0-6378-4240-883a-7613ef2d7eae.pdf
+    retrieved_at: '2026-08-24'
+    path: official_grade_review.md
+    verified: true
+    status: official_snapshot
+  - key: wuxi-classrooms
+    url: https://wx.seu.edu.cn/2026/0702/c40629a575371/page.htm
+    retrieved_at: '2026-08-24'
+    path: official_wuxi_classrooms.md
+    verified: true
+    status: official_snapshot
