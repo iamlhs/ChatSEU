@@ -55,6 +55,11 @@ class LocalRetriever:
     def search(self, query: str, k: int) -> list[Evidence]:
         """Return up to ``k`` evidence records in deterministic score order."""
 
+        return [evidence for evidence, _ in self.search_scored(query, k)]
+
+    def search_scored(self, query: str, k: int) -> list[tuple[Evidence, float]]:
+        """Return evidence together with its cosine score for thresholded use."""
+
         if k <= 0 or not self._chunks or not query.strip():
             return []
         query_vector = self._tfidf(
@@ -72,11 +77,14 @@ class LocalRetriever:
             scored.append((score, position))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [
-            Evidence(
-                doc_id=self._chunks[position].doc_id,
-                source_url=self._chunks[position].source_url,
-                retrieved_at=self._chunks[position].retrieved_at,
-                text=self._chunks[position].text,
+            (
+                Evidence(
+                    doc_id=self._chunks[position].doc_id,
+                    source_url=self._chunks[position].source_url,
+                    retrieved_at=self._chunks[position].retrieved_at,
+                    text=self._chunks[position].text,
+                ),
+                score,
             )
-            for _, position in scored[:k]
+            for score, position in scored[:k]
         ]

@@ -1,22 +1,38 @@
+# Python
 __pycache__/
 *.py[cod]
+*.egg
+*.egg-info/
+.venv/
+venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Tooling and local state
 .superpowers/
-.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+node_modules/
+*.log
+.env
+.env.*
+!.env.example
+
+# Build outputs
 dist/
 build/
-*.egg-info/
+/site/
 
 # Model artifacts and experiment outputs
 /data/*
 !/data/sources/
 !/data/sources/**
+/artifacts/
 /outputs/
 /checkpoints/
 /wandb/
-
-# Secrets and local editor files
-.env
-.vscode/
-.idea/

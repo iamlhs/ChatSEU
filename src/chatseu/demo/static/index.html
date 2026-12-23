@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="ChatSEU 校园智能助手演示：规则路由 + RAG 引用 + 有界工具调用 + DeepSeek 流式回答">
+  <title>ChatSEU · 校园智能助手</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230d6b4f'/%3E%3Cstop offset='1' stop-color='%2323a67d'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='18' fill='url(%23g)'/%3E%3Cpath d='M50 26 32 17 14 26l18 9 18-9Z' fill='none' stroke='%23fff' stroke-width='3.4' stroke-linejoin='round'/%3E%3Cpath d='M21 31v10c6 4 16 4 22 0V31' fill='none' stroke='%23fff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true">
+    <span class="orb orb-1"></span>
+    <span class="orb orb-2"></span>
+    <span class="orb orb-3"></span>
+    <span class="grain-grid"></span>
+  </div>
+
+  <div class="app">
+    <div class="sidebar-scrim" id="sidebar-scrim"></div>
+
+    <aside class="sidebar" id="sidebar" aria-label="侧边栏">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10 12 5 2 10l10 5 10-5Z"/><path d="M6 12v5c3 2 9 2 12 0v-5"/><path d="M22 10v6"/></svg>
+        </span>
+        <div class="brand-copy">
+          <span class="brand-name">ChatSEU</span>
+          <span class="brand-sub">校园智能助手</span>
+        </div>
+        <button class="icon-btn sidebar-close" id="sidebar-close" type="button" aria-label="关闭侧边栏">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <button class="new-chat" id="new-chat" type="button">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>开启新对话</span>
+        <span class="kbd-hint">⌘K</span>
+      </button>
+
+      <section class="side-block">
+        <div class="side-heading">
+          <span>试试这样问</span>
+          <span class="side-count" id="example-count"></span>
+        </div>
+        <div class="example-list" id="example-list"></div>
+      </section>
+
+      <section class="side-block kb-block">
+        <div class="side-heading">
+          <span>校园知识库</span>
+          <span class="mini-badge" id="kb-count">—</span>
+        </div>
+        <div class="kb-list" id="kb-list"></div>
+      </section>
+
+      <div class="side-foot">
+        <div class="side-foot-line">
+          <span class="live-dot" id="side-dot"></span>
+          <span id="side-mode-text">正在连接服务…</span>
+        </div>
+        <p>演示项目 · 公开资料快照 + 合成 mock 数据</p>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="打开侧边栏">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="topbar-copy">
+          <h1>校园问答</h1>
+          <p id="topbar-sub">正在获取服务状态…</p>
+        </div>
+        <div class="topbar-right">
+          <div class="status-pill" id="status-pill" role="status">
+            <span class="status-dot"></span>
+            <span id="status-text">连接中</span>
+          </div>
+          <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换明暗主题" title="切换明暗主题">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="chat-scroll" id="chat-scroll">
+        <div class="chat-inner" id="chat-inner">
+          <section class="welcome" id="welcome">
+            <div class="welcome-eyebrow">
+              <span class="eyebrow-dot"></span>
+              <span id="eyebrow-text">RAG 检索 · Function Calling · SSE 流式输出</span>
+            </div>
+            <h2>你好，我是 <span class="grad-text">ChatSEU</span></h2>
+            <p class="welcome-lead">东南大学校园问答演示助手。先用规则路由划定能力边界，再检索官方资料快照或调用校园工具，让每个回答都有据可查。</p>
+            <div class="prompt-grid" id="prompt-grid"></div>
+            <div class="capability-row">
+              <div class="cap">
+                <span class="cap-icon">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+                </span>
+                <div><strong>知识库检索</strong><small>官方资料快照 · 逐条引用溯源</small></div>
+              </div>
+              <div class="cap">
+                <span class="cap-icon">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+                </span>
+                <div><strong>有界工具调用</strong><small>参数校验 · 去重 · 最多三步</small></div>
+              </div>
+              <div class="cap">
+                <span class="cap-icon">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                </span>
+                <div><strong>流式回答</strong><small>SSE 实时输出 · 可随时停止</small></div>
+              </div>
+            </div>
+          </section>
+
+          <div class="messages" id="messages" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <div class="composer-area">
+        <form class="composer" id="composer" autocomplete="off">
+          <textarea id="input" rows="1" placeholder="问我任何校园问题，例如：图书馆几点关门？" maxlength="2000" aria-label="输入问题"></textarea>
+          <button class="send-btn" id="send-btn" type="submit" aria-label="发送" title="发送" disabled>
+            <svg class="icon send-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+            <span class="stop-icon" aria-hidden="true"></span>
+          </button>
+        </form>
+        <div class="composer-foot">
+          <span><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+          <span>回答由 AI 生成，请以学校官方通知为准</span>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="toast-stack" id="toast-stack" aria-live="assertive"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
